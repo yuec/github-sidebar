@@ -79,6 +79,100 @@ export function inspectGitRepo(dirPath) {
   };
 }
 
+function extractSafeRemoteHost(remoteUrl = '') {
+  const raw = String(remoteUrl || '').trim();
+  if (!raw) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw)) {
+    try {
+      const u = new URL(raw);
+      return String(u.hostname || '').toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+  const scpMatch = raw.match(/^(?:[^@/\s]+@)?([A-Za-z0-9.-]+\.[A-Za-z]{2,}):.+$/);
+  return scpMatch ? scpMatch[1].toLowerCase() : '';
+}
+
+function inspectUnsupportedGitRepo(dirPath) {
+  if (!isSafeScanDir(dirPath)) return null;
+  let rootDir = '';
+  try {
+    rootDir = runReadOnlyGit(dirPath, ['rev-parse', '--show-toplevel']);
+  } catch {
+    return null;
+  }
+  if (!rootDir || !isSafeScanDir(rootDir)) return null;
+
+  let remoteUrl = '';
+  try {
+    remoteUrl = runReadOnlyGit(rootDir, ['remote', 'get-url', 'origin']);
+  } catch {
+    try {
+      const remotes = runReadOnlyGit(rootDir, ['remote'])
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (remotes.length > 0) {
+        remoteUrl = runReadOnlyGit(rootDir, ['remote', 'get-url', remotes[0]]);
+      }
+    } catch {
+      remoteUrl = '';
+    }
+  }
+
+  if (normalizeRepoSlug(remoteUrl)) return null;
+
+  return {
+    rootDir,
+    alias: path.basename(rootDir) || 'repo',
+    remoteHost: extractSafeRemoteHost(remoteUrl),
+    reason: remoteUrl ? 'non_github_remote' : 'no_remote',
+  };
+}
+
+export function detectUnsupportedGitReposInPaths(paths = []) {
+  const unsupported = [];
+  const seenRoots = new Set();
+
+  function addUnsupported(info) {
+    if (!info || !info.rootDir) return;
+    if (seenRoots.has(info.rootDir) || unsupported.length >= 5) return;
+    seenRoots.add(info.rootDir);
+    unsupported.push(info);
+  }
+
+  for (const rawPath of paths || []) {
+    if (!isSafeScanDir(rawPath)) continue;
+    if (inspectGitRepo(rawPath)) continue;
+    const directUnsupported = inspectUnsupportedGitRepo(rawPath);
+    if (directUnsupported) {
+      addUnsupported(directUnsupported);
+      continue;
+    }
+
+    let entries = [];
+    try {
+      entries = fs.readdirSync(rawPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    let inspectedChildren = 0;
+    for (const ent of entries) {
+      if (inspectedChildren >= 25 || unsupported.length >= 5) break;
+      if (!ent.isDirectory()) continue;
+      if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
+      inspectedChildren += 1;
+      const childPath = path.join(rawPath, ent.name);
+      if (inspectGitRepo(childPath)) continue;
+      const childUnsupported = inspectUnsupportedGitRepo(childPath);
+      if (childUnsupported) addUnsupported(childUnsupported);
+    }
+  }
+
+  return unsupported;
+}
+
 export function detectGitReposInPaths(paths = []) {
   const detected = [];
   const seenRepos = new Set();
@@ -159,6 +253,10 @@ export function ensureWorkspaceProjectsRegistered(
   );
   let cfg = loadConfig();
   const detectedRepos = detectGitReposInPaths(cleanPaths);
+  const unsupportedRepos =
+    cleanPaths.length > 0 && detectedRepos.length === 0
+      ? detectUnsupportedGitReposInPaths(cleanPaths)
+      : [];
   const registeredProjects = [];
   const matchedProjectIds = [];
 
@@ -238,6 +336,7 @@ export function ensureWorkspaceProjectsRegistered(
       alias: d.alias,
     })),
     projectIds: Array.from(new Set(matchedProjectIds)),
+    ...(unsupportedRepos.length > 0 ? { unsupportedRepos } : {}),
     ...(cleanInputSig ? { lastUserInputSig: cleanInputSig } : {}),
     updatedAt: Date.now(),
   };

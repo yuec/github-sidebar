@@ -99,7 +99,7 @@ export function SettingsSheet({
   onRepoScopeChange,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.5',
+  clientVersion = '1.6.6',
   sidecar,
   ghAuth,
   agentApi,
@@ -490,7 +490,7 @@ export function SettingsSheet({
                       <div className="space-y-1.5 rounded-lg border bg-background px-2.5 py-2 text-[11.5px]">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-medium text-foreground">
-                            当前对话未绑定本地工作区目录（无工作区会话）
+                            当前会话未关联 GitHub 代码仓库（仅支持 GitHub 仓库）
                           </span>
                           <Button
                             variant="ghost"
@@ -517,18 +517,22 @@ export function SettingsSheet({
                               ))}
                         </div>
                         <p className="text-[11px] text-muted-foreground">
-                          自动唤醒与 @提及 仍对已启用项目正常生效；切换到代码仓库对话时会自动识别。
+                          自动唤醒与 @提及 仍对已启用项目正常生效；切换到 GitHub 仓库对话时会自动识别。
                         </p>
                       </div>
                     );
                   }
 
                   if (hasActivePaths) {
+                    const unsupported = activeWorkspace?.unsupportedRepos || [];
+                    const unsupportedHosts = unsupported
+                      .map((u) => (u.remoteHost ? u.remoteHost : '未配置远程地址'))
+                      .filter(Boolean);
                     return (
                       <div className="space-y-1.5 rounded-lg border border-amber-500/30 bg-amber-500/8 px-2.5 py-2 text-[11.5px]">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-medium text-amber-800 dark:text-amber-300">
-                            已扫描当前目录，但未找到含 GitHub remote 的 Git 仓库
+                            仅支持 GitHub 代码仓库
                           </span>
                           <Button
                             variant="ghost"
@@ -540,8 +544,13 @@ export function SettingsSheet({
                             重新探测
                           </Button>
                         </div>
+                        <p className="text-[11px] leading-relaxed text-amber-900/90 dark:text-amber-200/90">
+                          {unsupported.length > 0
+                            ? `检测到非 GitHub 仓库（${Array.from(new Set(unsupportedHosts)).join(' / ')}）。本插件仅支持 github.com 代码仓库的同步与自动唤醒。`
+                            : '当前工作区目录不是 GitHub 代码仓库（含普通非代码文件夹，支持目录本身或其下一级子目录）。'}
+                        </p>
                         <div className="truncate font-mono text-[11px] text-muted-foreground">
-                          目录：{activeWorkspace?.workspacePaths.join(' | ')}（支持目录本身或其下一级子目录）
+                          目录：{activeWorkspace?.workspacePaths.join(' | ')}
                         </div>
                       </div>
                     );
@@ -549,7 +558,7 @@ export function SettingsSheet({
 
                   return (
                     <div className="flex items-center justify-between gap-2 rounded-lg border bg-background px-2.5 py-2 text-[11.5px] text-muted-foreground">
-                      <span>当前对话尚未探测到关联的 GitHub 代码仓库。打开代码仓库对话后会自动识别，或在下方输入本地路径扫描。</span>
+                      <span>尚未探测到 GitHub 代码仓库（本插件仅支持 GitHub 仓库）。打开 GitHub 仓库对话后会自动识别，或在下方输入本地路径扫描。</span>
                       <Button
                         variant="ghost"
                         size="xs"

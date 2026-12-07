@@ -1646,6 +1646,7 @@ server.registerTool(
           ...buildUiState(db, cfg, { extra }),
           scanSummary: {
             detectedRepos: scanRes.detectedRepos,
+            unsupportedRepos: scanRes.context?.unsupportedRepos || [],
             registeredCount: scanRes.registeredProjects.length,
             projectIds: scanRes.projectIds,
             scanSource: 'manual',
@@ -1723,6 +1724,7 @@ server.registerTool(
         ...buildUiState(db, cfg, { extra }),
         scanSummary: {
           detectedRepos: scanRes.detectedRepos,
+          unsupportedRepos: scanRes.context?.unsupportedRepos || [],
           registeredCount: scanRes.registeredProjects.length,
           projectIds: scanRes.projectIds,
           scanSource,

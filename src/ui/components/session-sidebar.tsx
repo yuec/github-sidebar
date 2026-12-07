@@ -64,6 +64,11 @@ export interface SessionSidebarProps {
   onSearchChange: (q: string) => void;
   repoScope: string;
   onRepoScopeChange: (scope: string) => void;
+  unsupportedNotice?: {
+    title: string;
+    detail: string;
+    paths: string[];
+  } | null;
   filterChip: 'all' | 'pending' | 'unread';
   onFilterChipChange: (chip: 'all' | 'pending' | 'unread') => void;
   typeFilter: 'all' | 'pr' | 'issue' | 'closed';
@@ -93,6 +98,7 @@ export function SessionSidebar({
   onSearchChange,
   repoScope,
   onRepoScopeChange,
+  unsupportedNotice = null,
   filterChip,
   onFilterChipChange,
   typeFilter,
@@ -114,7 +120,7 @@ export function SessionSidebar({
 
   const hasCurrent = projects.some((p) => p.isCurrentWorkspace);
   const currentProject = projects.find((p) => p.isCurrentWorkspace);
-  const showScope = projects.length > 1;
+  const showScope = projects.length > 1 || Boolean(unsupportedNotice && projects.length > 0);
   const effectiveScope =
     repoScope === 'auto' || repoScope === 'all' || projects.some((p) => p.id === repoScope)
       ? repoScope
@@ -269,6 +275,28 @@ export function SessionSidebar({
                 查看示例数据 (Demo)
               </Button>
             </div>
+          </div>
+        ) : scopedProjects.length === 0 && unsupportedNotice ? (
+          <div className="m-1.5 space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/8 p-3 text-xs">
+            <div className="font-semibold text-amber-800 dark:text-amber-300">
+              {unsupportedNotice.title}
+            </div>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              {unsupportedNotice.detail}
+            </p>
+            {unsupportedNotice.paths.length > 0 && (
+              <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                {unsupportedNotice.paths.join(' | ')}
+              </div>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              className="w-full"
+              onClick={() => onRepoScopeChange('all')}
+            >
+              查看全部 GitHub 仓库 ({projects.length})
+            </Button>
           </div>
         ) : (
           scopedProjects.map((proj) => {

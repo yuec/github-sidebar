@@ -67,7 +67,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.5';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.6';
 
 const PANE_ID =
   globalThis.crypto?.randomUUID?.() ||
@@ -404,6 +404,7 @@ export default function WakeupApp() {
       setCapabilities(hostCaps);
       if (!hostCaps?.message) {
         setComposerMode('github');
+        setRepoScope((prev) => (prev === 'auto' ? 'all' : prev));
       }
       applyThemeContext(mcpApp.getHostContext());
 
@@ -483,7 +484,52 @@ export default function WakeupApp() {
       (!config?.projects || config.projects.length === 0)
   );
 
+  const isConversationPane = Boolean(capabilities?.message);
+  const isUnsupportedAutoScope = Boolean(
+    !isDemoActive &&
+      isConversationPane &&
+      repoScope === 'auto' &&
+      activeWorkspace &&
+      (!activeWorkspace.detectedRepos || activeWorkspace.detectedRepos.length === 0)
+  );
+
+  const unsupportedWorkspaceInfo = React.useMemo(() => {
+    if (!isUnsupportedAutoScope || !activeWorkspace) return null;
+    const paths = activeWorkspace.workspacePaths || [];
+    const unsupported = activeWorkspace.unsupportedRepos || [];
+    const hosts = unsupported
+      .map((u) => (u.remoteHost ? u.remoteHost : '未配置远程地址'))
+      .filter(Boolean);
+    if (unsupported.length > 0) {
+      return {
+        title: '仅支持 GitHub 代码仓库',
+        detail: `当前工作区检测到非 GitHub 仓库（${Array.from(new Set(hosts)).join(' / ')}）。本插件仅支持 github.com 代码仓库的 Issue / PR 同步与自动唤醒。`,
+        paths,
+        hosts,
+      };
+    }
+    if (paths.length > 0) {
+      return {
+        title: '仅支持 GitHub 代码仓库',
+        detail:
+          '当前工作区目录不是 GitHub 代码仓库（含普通非代码文件夹或未配置 github.com 远程地址）。本插件仅支持 GitHub 代码仓库（支持目录本身或其下一级子目录）。',
+        paths,
+        hosts: [] as string[],
+      };
+    }
+    return {
+      title: '仅支持 GitHub 代码仓库',
+      detail:
+        '当前会话未关联本地 GitHub 代码仓库。本插件仅支持 GitHub 代码仓库，请在 GitHub 仓库工作区中发送消息自动识别，或切换查看已监控的 GitHub 仓库。',
+      paths: [] as string[],
+      hosts: [] as string[],
+    };
+  }, [isUnsupportedAutoScope, activeWorkspace]);
+
   const scopedProjects = React.useMemo(() => {
+    if (isUnsupportedAutoScope) {
+      return [];
+    }
     if (repoScope === 'all' || projects.length <= 1) {
       return projects;
     }
@@ -493,7 +539,7 @@ export default function WakeupApp() {
     }
     const pinned = projects.filter((p) => p.id === repoScope);
     return pinned.length > 0 ? pinned : projects;
-  }, [projects, repoScope]);
+  }, [isUnsupportedAutoScope, projects, repoScope]);
 
   const scopedProjectIds = React.useMemo(
     () => new Set(scopedProjects.map((p) => p.id)),
@@ -502,7 +548,7 @@ export default function WakeupApp() {
 
   const visibleActiveSession = React.useMemo(
     () =>
-      activeSession && (scopedProjects.length === 0 || scopedProjectIds.has(activeSession.project_id))
+      activeSession && scopedProjects.length > 0 && scopedProjectIds.has(activeSession.project_id)
         ? activeSession
         : null,
     [activeSession, scopedProjects.length, scopedProjectIds]
@@ -873,9 +919,17 @@ export default function WakeupApp() {
       if (!scanPath) {
         setSheetTab('general');
         setSheetOpen(true);
-        showToast('当前未探测到可用工作区目录，请在下方输入本地路径手动扫描');
+        showToast(
+          summary?.unsupportedRepos?.length
+            ? '仅支持 GitHub 代码仓库：检测到非 GitHub 或无 remote 仓库'
+            : '当前未探测到 GitHub 代码仓库（仅支持 GitHub 仓库）'
+        );
       } else {
-        showToast('未在该目录或其下一级子目录发现 GitHub Git 仓库');
+        showToast(
+          summary?.unsupportedRepos?.length
+            ? '仅支持 GitHub 代码仓库：检测到非 GitHub 远程地址或未配置 remote 的 Git 仓库'
+            : '仅支持 GitHub 代码仓库：该目录不是 GitHub 代码仓库（支持目录本身或其下一级子目录）'
+        );
       }
       return false;
     } catch (err) {
@@ -1201,6 +1255,7 @@ export default function WakeupApp() {
             onSearchChange={setSearchQuery}
             repoScope={repoScope}
             onRepoScopeChange={setRepoScope}
+            unsupportedNotice={unsupportedWorkspaceInfo}
             filterChip={filterChip}
             onFilterChipChange={setFilterChip}
             typeFilter={typeFilter}
@@ -1260,6 +1315,46 @@ export default function WakeupApp() {
                     <EmptyTitle className="text-destructive">初始化异常</EmptyTitle>
                     <EmptyDescription className="text-xs">{initError}</EmptyDescription>
                   </EmptyHeader>
+                ) : unsupportedWorkspaceInfo ? (
+                  <>
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon" className="bg-amber-500/10 text-amber-600 dark:text-amber-400">
+                        <GitBranch />
+                      </EmptyMedia>
+                      <EmptyTitle>{unsupportedWorkspaceInfo.title}</EmptyTitle>
+                      <EmptyDescription className="max-w-[420px] text-xs leading-relaxed">
+                        {unsupportedWorkspaceInfo.detail}
+                      </EmptyDescription>
+                    </EmptyHeader>
+                    {unsupportedWorkspaceInfo.paths.length > 0 && (
+                      <div className="max-w-[420px] truncate rounded-md border bg-muted/40 px-2.5 py-1 font-mono text-[11px] text-muted-foreground">
+                        工作区目录：{unsupportedWorkspaceInfo.paths.join(' | ')}
+                      </div>
+                    )}
+                    <EmptyContent>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        {projects.length > 0 && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setRepoScope('all')}
+                          >
+                            查看已监控的 GitHub 仓库 ({projects.length})
+                          </Button>
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            setSheetTab('general');
+                            setSheetOpen(true);
+                          }}
+                        >
+                          手动扫描 / 添加 GitHub 仓库
+                        </Button>
+                      </div>
+                    </EmptyContent>
+                  </>
                 ) : scopedProjects.length === 1 ? (
                   <>
                     <EmptyHeader>

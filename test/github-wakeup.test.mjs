@@ -2419,3 +2419,75 @@ test('Background hook anti-hijack guard blocks subagents and unchanged PreInvoca
     fs.rmSync(tmpBgRepo, { recursive: true, force: true });
   }
 });
+
+test('Unsupported workspaces (non-GitHub remote, no-remote git, plain non-code folder) strip credentials and stay unregistered', async () => {
+  const tmpData = makeTempDir('gw-unsup-data-');
+  const tmpGitlab = makeTempDir('gw-unsup-gitlab-');
+  const tmpNoRemote = makeTempDir('gw-unsup-noremote-');
+  const tmpPlain = makeTempDir('gw-unsup-plain-');
+  const tmpGithub = makeTempDir('gw-unsup-github-');
+
+  execFileSync('git', ['init'], { cwd: tmpGitlab, stdio: 'ignore' });
+  execFileSync(
+    'git',
+    ['remote', 'add', 'origin', 'https://alice:super-secret-token@gitlab.com/team/proj.git'],
+    { cwd: tmpGitlab, stdio: 'ignore' }
+  );
+  execFileSync('git', ['init'], { cwd: tmpNoRemote, stdio: 'ignore' });
+  fs.writeFileSync(path.join(tmpPlain, 'notes.txt'), 'plain non-code folder\n', 'utf8');
+  execFileSync('git', ['init'], { cwd: tmpGithub, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/valid-org/valid-repo.git'], {
+    cwd: tmpGithub,
+    stdio: 'ignore',
+  });
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { loadConfig } = await import('../src/shared/config.mjs');
+  const { detectUnsupportedGitReposInPaths, ensureWorkspaceProjectsRegistered } = await import(
+    '../src/shared/workspace.mjs'
+  );
+  const db = openDatabase();
+
+  try {
+    const glOnly = detectUnsupportedGitReposInPaths([tmpGitlab]);
+    assert.equal(glOnly.length, 1);
+    assert.equal(glOnly[0].reason, 'non_github_remote');
+    assert.equal(glOnly[0].remoteHost, 'gitlab.com');
+    const serialized = JSON.stringify(glOnly);
+    assert.ok(!serialized.includes('alice'));
+    assert.ok(!serialized.includes('super-secret-token'));
+
+    const nrOnly = detectUnsupportedGitReposInPaths([tmpNoRemote]);
+    assert.equal(nrOnly.length, 1);
+    assert.equal(nrOnly[0].reason, 'no_remote');
+    assert.equal(nrOnly[0].remoteHost, '');
+
+    assert.deepEqual(detectUnsupportedGitReposInPaths([tmpPlain]), []);
+    assert.deepEqual(detectUnsupportedGitReposInPaths([tmpGithub]), []);
+
+    const glReg = ensureWorkspaceProjectsRegistered(db, [tmpGitlab], {
+      conversationId: 'conv-gl',
+    });
+    assert.equal(glReg.detectedRepos.length, 0);
+    assert.equal(glReg.context.unsupportedRepos?.length, 1);
+    assert.equal(glReg.context.unsupportedRepos?.[0].remoteHost, 'gitlab.com');
+
+    const cfgAfterGl = loadConfig();
+    assert.equal(cfgAfterGl.projects.length, 0);
+
+    const plainReg = ensureWorkspaceProjectsRegistered(db, [tmpPlain], {
+      conversationId: 'conv-plain',
+    });
+    assert.equal(plainReg.detectedRepos.length, 0);
+    assert.equal(plainReg.context.unsupportedRepos, undefined);
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpGitlab, { recursive: true, force: true });
+    fs.rmSync(tmpNoRemote, { recursive: true, force: true });
+    fs.rmSync(tmpPlain, { recursive: true, force: true });
+    fs.rmSync(tmpGithub, { recursive: true, force: true });
+  }
+});

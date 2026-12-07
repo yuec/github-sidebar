@@ -153,10 +153,18 @@ export interface AgentApiInfo {
   source?: string;
 }
 
+export interface UnsupportedRepoInfo {
+  rootDir: string;
+  alias: string;
+  remoteHost?: string;
+  reason: 'non_github_remote' | 'no_remote' | string;
+}
+
 export interface WorkspaceContext {
   conversationId: string;
   workspacePaths: string[];
   detectedRepos: Array<{ repo: string; rootDir: string; alias: string }>;
+  unsupportedRepos?: UnsupportedRepoInfo[];
   projectIds: string[];
   lastUserInputSig?: string;
   updatedAt: number;
@@ -217,6 +225,7 @@ export interface UiPayload {
   };
   scanSummary?: {
     detectedRepos?: Array<{ repo: string; rootDir: string; alias: string }>;
+    unsupportedRepos?: UnsupportedRepoInfo[];
     registeredCount?: number;
     projectIds?: string[];
     scanSource?: string;
