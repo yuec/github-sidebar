@@ -1,0 +1,1623 @@
+import * as React from 'react';
+import {
+  App as McpExtApp,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+  type McpUiHostContext,
+} from '@modelcontextprotocol/ext-apps';
+import {
+  AlertTriangle,
+  GitBranch,
+  Loader2,
+  MessageSquareDashed,
+  PanelLeft,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+} from 'lucide-react';
+import { parseMessageIdentity, stripHtmlAndMarkdownToPlain } from './message-parser.mjs';
+import {
+  ChatMessageRow,
+  OpeningContextCard,
+  PromptInput,
+  ToolTraceRow,
+} from '@/components/ai-conversation';
+import { ConversationHeader, type ParticipantItem } from '@/components/conversation-header';
+import { SessionSidebar } from '@/components/session-sidebar';
+import { SettingsSheet, type SettingsTab } from '@/components/settings-sheet';
+import { StartupSkeleton } from '@/components/startup-skeleton';
+import { Button } from '@/components/ui/button';
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from '@/components/ui/empty';
+import {
+  MessageScroller,
+  MessageScrollerButton,
+  MessageScrollerContent,
+  MessageScrollerItem,
+  MessageScrollerProvider,
+  MessageScrollerViewport,
+} from '@/components/ui/message-scroller';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { Trace } from '@/components/ui/trace';
+import { formatRelativeTime } from '@/lib/time';
+import type {
+  AgentApiInfo,
+  DiagnosticsPayload,
+  GhAuthInfo,
+  GlobalConfig,
+  HostCaps,
+  ImportPreviewPayload,
+  PendingPaneWakeup,
+  ProjectConfig,
+  QuoteState,
+  SessionItem,
+  SidecarHealth,
+  TimelineEvent,
+  UiPayload,
+  WakeupLogEntry,
+  WorkspaceContext,
+} from '@/lib/types';
+import { cn } from '@/lib/utils';
+
+const CLIENT_UI_VERSION =
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.4';
+
+const PANE_ID =
+  globalThis.crypto?.randomUUID?.() ||
+  `pane-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+
+const VALID_MODES = ['active-pane', 'per-project', 'notify-only'];
+
+function applyThemeContext(ctx?: McpUiHostContext | null) {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    const isDark = ctx.theme === 'dark';
+    document.documentElement.classList.toggle('dark', isDark);
+    document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
+  }
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+}
+
+export default function WakeupApp() {
+  const mcpAppRef = React.useRef<McpExtApp | null>(null);
+  if (!mcpAppRef.current) {
+    mcpAppRef.current = new McpExtApp({ name: 'GitHub Wakeup', version: CLIENT_UI_VERSION }, {});
+  }
+  const mcpApp = mcpAppRef.current;
+
+  const [config, setConfig] = React.useState<GlobalConfig | null>(null);
+  const [projects, setProjects] = React.useState<ProjectConfig[]>([]);
+  const [sessions, setSessions] = React.useState<SessionItem[]>([]);
+  const [activeWorkspace, setActiveWorkspace] = React.useState<WorkspaceContext | null>(null);
+  const [lastDetectedWorkspace, setLastDetectedWorkspace] = React.useState<WorkspaceContext | null>(null);
+  const [hasLegacyWakeAgents, setHasLegacyWakeAgents] = React.useState(false);
+  const [legacyWakeAgentIds, setLegacyWakeAgentIds] = React.useState<string[]>([]);
+  const [activeSession, setActiveSession] = React.useState<SessionItem | null>(null);
+  const [timeline, setTimeline] = React.useState<TimelineEvent[]>([]);
+  const [sidecar, setSidecar] = React.useState<SidecarHealth | null>(null);
+  const [ghAuth, setGhAuth] = React.useState<GhAuthInfo | null>(null);
+  const [agentApi, setAgentApi] = React.useState<AgentApiInfo | null>(null);
+  const [wakeupLogs, setWakeupLogs] = React.useState<WakeupLogEntry[]>([]);
+  const [serverPluginVersion, setServerPluginVersion] = React.useState<string | null>(null);
+  const [serverBootVersion, setServerBootVersion] = React.useState<string | null>(null);
+  const [legacyServerDetected, setLegacyServerDetected] = React.useState(false);
+  const [capabilities, setCapabilities] = React.useState<HostCaps | null>(null);
+  const [diagnostics, setDiagnostics] = React.useState<DiagnosticsPayload | null>(null);
+  const [importPreview, setImportPreview] = React.useState<ImportPreviewPayload | null>(null);
+  const [initError, setInitError] = React.useState<string | null>(null);
+
+  // Filter & navigation state
+  const [searchQuery, setSearchQuery] = React.useState('');
+  const [searchResults, setSearchResults] = React.useState<SessionItem[] | null>(null);
+  const [scopeMode, setScopeMode] = React.useState<'current' | 'all'>('all');
+  const [scopeManuallySet, setScopeManuallySet] = React.useState(false);
+  const [filterChip, setFilterChip] = React.useState<'all' | 'pending' | 'unread'>('all');
+  const [typeFilter, setTypeFilter] = React.useState<'all' | 'pr' | 'issue' | 'closed'>('all');
+
+  // Layout & thread view state
+  const [isMobile, setIsMobile] = React.useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 780 : false
+  );
+  const [mobileView, setMobileView] = React.useState<'list' | 'detail'>('list');
+  const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
+  const [collapseBots, setCollapseBots] = React.useState(true);
+  const [expandedBotIds, setExpandedBotIds] = React.useState<Record<string, boolean>>({});
+  const [speakerFilter, setSpeakerFilter] = React.useState('');
+  const [syncingAll, setSyncingAll] = React.useState(false);
+  const [bootPhase, setBootPhase] = React.useState<'connecting' | 'loading' | 'ready' | 'error'>(
+    'connecting'
+  );
+  const [bootSlow, setBootSlow] = React.useState(false);
+  const [loadingSession, setLoadingSession] = React.useState(false);
+
+  // Composer state
+  const [composerMode, setComposerMode] = React.useState<'agent' | 'github'>('agent');
+  const [composerValue, setComposerValue] = React.useState('');
+  const [composerQuote, setComposerQuote] = React.useState<QuoteState | null>(null);
+  const [ghConfirmPending, setGhConfirmPending] = React.useState(false);
+  const ghConfirmTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Settings Sheet state
+  const [sheetOpen, setSheetOpen] = React.useState(false);
+  const [sheetTab, setSheetTab] = React.useState<SettingsTab>('general');
+  const [projectFormOpen, setProjectFormOpen] = React.useState(false);
+  const [editingProject, setEditingProject] = React.useState<ProjectConfig | null>(null);
+  const [legacyOpenDefault, setLegacyOpenDefault] = React.useState(false);
+
+  // Toast state
+  const [toastMsg, setToastMsg] = React.useState<string | null>(null);
+  const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Fresh refs for poll loop
+  const seqRef = React.useRef(0);
+  const pollingRef = React.useRef(false);
+  const connectedRef = React.useRef(false);
+  const bootPhaseRef = React.useRef(bootPhase);
+  bootPhaseRef.current = bootPhase;
+  const activeSessionRef = React.useRef<SessionItem | null>(null);
+  const capabilitiesRef = React.useRef<HostCaps | null>(null);
+  const scopeManuallySetRef = React.useRef(false);
+
+  activeSessionRef.current = activeSession;
+  capabilitiesRef.current = capabilities;
+  scopeManuallySetRef.current = scopeManuallySet;
+
+  const showToast = React.useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(null), 2600);
+  }, []);
+
+  const copyTextSafe = React.useCallback(
+    async (text: string, okMsg = '已复制到剪贴板') => {
+      const val = String(text || '');
+      if (!val) return false;
+      try {
+        await navigator.clipboard?.writeText?.(val);
+        if (okMsg) showToast(okMsg);
+        return true;
+      } catch {
+        showToast('复制失败，请手动选中复制');
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  const openExternalUrl = React.useCallback(
+    async (url: string) => {
+      const target = String(url || '').trim();
+      if (!target) return false;
+      try {
+        if (capabilitiesRef.current?.openLinks && typeof mcpApp.openLink === 'function') {
+          const res = await mcpApp.openLink({ url: target });
+          if (!res?.isError) return true;
+        }
+      } catch {
+        // fallback
+      }
+      try {
+        const win = window.open(target, '_blank', 'noopener,noreferrer');
+        if (win) return true;
+      } catch {
+        // fallback
+      }
+      return copyTextSafe(target, '已复制链接，请在浏览器打开');
+    },
+    [mcpApp, copyTextSafe]
+  );
+
+  const mergePayload = React.useCallback((data?: UiPayload | null) => {
+    if (!data || typeof data !== 'object') return;
+    if (data.config) {
+      setConfig(data.config);
+      if (typeof (data.config as unknown as Record<string, unknown>).wakeupEnabled !== 'boolean') {
+        setLegacyServerDetected(true);
+      } else if (data.serverVersion && data.serverVersion === CLIENT_UI_VERSION) {
+        setLegacyServerDetected(false);
+      }
+    }
+    if (Array.isArray(data.projects)) {
+      setProjects(data.projects);
+      const hasCurrent = data.projects.some((p) => p.isCurrentWorkspace);
+      if (!hasCurrent) {
+        setScopeMode('all');
+      } else if (!scopeManuallySetRef.current) {
+        setScopeMode('current');
+      }
+    }
+    if (Array.isArray(data.sessions)) setSessions(data.sessions);
+    if ('activeWorkspace' in data) setActiveWorkspace(data.activeWorkspace ?? null);
+    if ('lastDetectedWorkspace' in data) setLastDetectedWorkspace(data.lastDetectedWorkspace ?? null);
+    if (typeof data.hasLegacyWakeAgents === 'boolean') setHasLegacyWakeAgents(data.hasLegacyWakeAgents);
+    if (Array.isArray(data.legacyWakeAgentIds)) setLegacyWakeAgentIds(data.legacyWakeAgentIds);
+    if ('activeSession' in data) setActiveSession(data.activeSession ?? null);
+    if (Array.isArray(data.timeline)) setTimeline(data.timeline);
+    if (data.sidecar) setSidecar(data.sidecar);
+    if ('ghAuth' in data && data.ghAuth) setGhAuth(data.ghAuth);
+    if (data.agentApi) setAgentApi(data.agentApi);
+    if (Array.isArray(data.wakeupLogs)) setWakeupLogs(data.wakeupLogs);
+    if (data.pluginVersion) setServerPluginVersion(data.pluginVersion);
+    if (data.serverVersion) setServerBootVersion(data.serverVersion);
+    if (typeof data.seq === 'number') seqRef.current = data.seq;
+  }, []);
+
+  const callAppTool = React.useCallback(
+    async (
+      name: string,
+      args: Record<string, unknown> = {},
+      { applyPayload = true }: { applyPayload?: boolean } = {}
+    ): Promise<UiPayload | undefined> => {
+      const res = await mcpApp.callServerTool({ name, arguments: args });
+      if (res?.isError) {
+        const contentArr = res.content as Array<{ text?: string }> | undefined;
+        throw new Error(contentArr?.[0]?.text || '操作失败');
+      }
+      const structured = res?.structuredContent as UiPayload | undefined;
+      if (applyPayload && structured) {
+        mergePayload(structured);
+      }
+      return structured;
+    },
+    [mcpApp, mergePayload]
+  );
+
+  const dispatchPendingPaneWakeups = React.useCallback(
+    async (items: PendingPaneWakeup[]) => {
+      if (!Array.isArray(items) || items.length === 0) return;
+      if (!capabilitiesRef.current?.message) return;
+
+      for (const item of items) {
+        try {
+          const claim = (await callAppTool(
+            'app_claim_pane_wakeup',
+            { eventKey: item.event_key, paneId: PANE_ID },
+            { applyPayload: false }
+          )) as { claimed?: boolean } | undefined;
+          if (!claim?.claimed) continue;
+
+          const text =
+            item.prompt_preview ||
+            `[GitHub Wakeup] ${item.repo} #${item.number} | ${item.matched_rule}\nref: repo=${item.repo} number=${item.number} kind=${item.kind} action=wakeup event=${item.event_key}`;
+
+          const res = await mcpApp.sendMessage({
+            role: 'user',
+            content: [{ type: 'text', text }],
+          });
+          const ok = !res?.isError;
+          await callAppTool('app_finish_pane_wakeup', {
+            eventKey: item.event_key,
+            status: ok ? 'sent' : 'failed',
+            detail: ok ? '已通过 active-pane 投递至当前对话' : '宿主拒绝 sendMessage',
+          });
+          if (ok) showToast(`已投递 active-pane 唤醒: #${item.number}`);
+        } catch (err) {
+          await callAppTool('app_finish_pane_wakeup', {
+            eventKey: item.event_key,
+            status: 'failed',
+            detail: err instanceof Error ? err.message : 'dispatch error',
+          }).catch(() => {});
+        }
+      }
+    },
+    [callAppTool, mcpApp, showToast]
+  );
+
+  const pollLoop = React.useCallback(async () => {
+    if (pollingRef.current) return;
+    pollingRef.current = true;
+    try {
+      const res = await callAppTool(
+        'app_poll_updates',
+        {
+          lastSeq: seqRef.current,
+          paneId: PANE_ID,
+          sessionKey: activeSessionRef.current?.session_key || undefined,
+        },
+        { applyPayload: false }
+      );
+      if (res) {
+        if (res.changed) {
+          mergePayload(res);
+          if (bootPhaseRef.current !== 'ready' && (res.config || Array.isArray(res.sessions))) {
+            setInitError(null);
+            setBootPhase('ready');
+          }
+        } else {
+          if (res.sidecar) setSidecar(res.sidecar);
+          if (res.pluginVersion) setServerPluginVersion(res.pluginVersion);
+          if (res.serverVersion) setServerBootVersion(res.serverVersion);
+        }
+        if (Array.isArray(res.pendingPaneWakeups) && res.pendingPaneWakeups.length > 0) {
+          await dispatchPendingPaneWakeups(res.pendingPaneWakeups);
+        }
+      }
+    } catch {
+      // ignore transient poll failures
+    } finally {
+      pollingRef.current = false;
+    }
+  }, [callAppTool, dispatchPendingPaneWakeups, mergePayload]);
+
+  // Responsive listener
+  React.useEffect(() => {
+    const onResize = () => setIsMobile(window.innerWidth < 780);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Slow-boot hint after 6 seconds in connecting/loading
+  React.useEffect(() => {
+    if (bootPhase !== 'connecting' && bootPhase !== 'loading') {
+      setBootSlow(false);
+      return;
+    }
+    const timer = setTimeout(() => setBootSlow(true), 6000);
+    return () => clearTimeout(timer);
+  }, [bootPhase]);
+
+  // Connect MCP host & start poll timer
+  React.useEffect(() => {
+    let alive = true;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (!alive) return;
+      const delay = document.visibilityState === 'visible' ? 2500 : 5000;
+      pollTimer = setTimeout(async () => {
+        await pollLoop();
+        scheduleNext();
+      }, delay);
+    };
+
+    (async () => {
+      mcpApp.ontoolinput = () => {};
+      mcpApp.ontoolresult = (result) => {
+        const structured = result?.structuredContent as UiPayload | undefined;
+        if (structured) {
+          mergePayload(structured);
+          if (structured.config || Array.isArray(structured.sessions)) {
+            setInitError(null);
+            setBootPhase('ready');
+          }
+        }
+      };
+      mcpApp.onhostcontextchanged = (ctx) => applyThemeContext(ctx);
+
+      await mcpApp.connect();
+      if (!alive) return;
+
+      connectedRef.current = true;
+      setBootPhase((prev) => (prev === 'ready' ? 'ready' : 'loading'));
+
+      const hostCaps = (mcpApp.getHostCapabilities() || {}) as HostCaps;
+      setCapabilities(hostCaps);
+      if (!hostCaps?.message) {
+        setComposerMode('github');
+      }
+      applyThemeContext(mcpApp.getHostContext());
+
+      try {
+        await callAppTool('app_bootstrap', { paneId: PANE_ID, refreshAuth: false });
+        if (!alive) return;
+        setInitError(null);
+        setBootPhase('ready');
+      } catch (err) {
+        if (!alive) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setInitError(msg);
+        setBootPhase((prev) => (prev === 'ready' ? 'ready' : 'error'));
+        showToast(`初始化失败: ${msg}`);
+      }
+
+      scheduleNext();
+    })().catch((err) => {
+      if (!alive) return;
+      setInitError(err instanceof Error ? err.message : String(err));
+      setBootPhase((prev) => (prev === 'ready' ? 'ready' : 'error'));
+    });
+
+    return () => {
+      alive = false;
+      if (pollTimer) clearTimeout(pollTimer);
+    };
+  }, [callAppTool, mcpApp, mergePayload, pollLoop, showToast]);
+
+  const handleRetryBootstrap = React.useCallback(async () => {
+    if (!connectedRef.current) {
+      window.location.reload();
+      return;
+    }
+    setInitError(null);
+    setBootSlow(false);
+    setBootPhase('loading');
+    try {
+      await callAppTool('app_bootstrap', { paneId: PANE_ID, refreshAuth: false });
+      setBootPhase('ready');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setInitError(msg);
+      setBootPhase('error');
+      showToast(`初始化失败: ${msg}`);
+    }
+  }, [callAppTool, showToast]);
+
+  // Debounced server-side timeline search
+  React.useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchResults(null);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      try {
+        const res = await callAppTool(
+          'app_search_sessions',
+          { query: q, filter: 'all', limit: 200 },
+          { applyPayload: false }
+        );
+        if (Array.isArray(res?.sessions)) {
+          setSearchResults(res.sessions);
+        }
+      } catch {
+        // fallback to client filter
+      }
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [callAppTool, searchQuery]);
+
+  // Derived collections
+  const isDemoActive = Boolean(
+    config?.demoMode &&
+      !config?.demoCleared &&
+      (!config?.projects || config.projects.length === 0)
+  );
+
+  const scopedProjects = React.useMemo(() => {
+    const hasCurrent = projects.some((p) => p.isCurrentWorkspace);
+    if (hasCurrent && scopeMode === 'current' && projects.length > 1) {
+      return projects.filter((p) => p.isCurrentWorkspace);
+    }
+    return projects;
+  }, [projects, scopeMode]);
+
+  const allSourceSessions = React.useMemo(() => {
+    const q = searchQuery.trim();
+    if (q && Array.isArray(searchResults)) return searchResults;
+    if (!q) return sessions;
+    const lower = q.toLowerCase();
+    const numQ = lower.startsWith('#') ? lower.slice(1) : lower;
+    return sessions.filter((s) => {
+      if (numQ && String(s.number) === numQ) return true;
+      const labels = (s.labels || []).map((l) => l.name).join(' ').toLowerCase();
+      return (
+        String(s.title || '').toLowerCase().includes(lower) ||
+        String(s.repo || '').toLowerCase().includes(lower) ||
+        String(s.last_preview || '').toLowerCase().includes(lower) ||
+        labels.includes(lower)
+      );
+    });
+  }, [searchQuery, searchResults, sessions]);
+
+  const filteredSessions = React.useMemo(() => {
+    return allSourceSessions.filter((s) => {
+      if (filterChip === 'pending' && !(s.pending_wakeup && s.state === 'open')) return false;
+      if (filterChip === 'unread' && !(s.unread_count > 0)) return false;
+      if (typeFilter === 'pr' && s.kind !== 'pr') return false;
+      if (typeFilter === 'issue' && s.kind !== 'issue') return false;
+      if (typeFilter === 'closed' && s.state !== 'closed') return false;
+      return true;
+    });
+  }, [allSourceSessions, filterChip, typeFilter]);
+
+  const activeProject = React.useMemo(
+    () => (activeSession ? projects.find((p) => p.id === activeSession.project_id) : undefined),
+    [activeSession, projects]
+  );
+
+  const parsedThread = React.useMemo(() => {
+    if (!activeSession) {
+      return {
+        openParsed: null,
+        items: [] as Array<{
+          ev: TimelineEvent;
+          evKey: string;
+          kind: 'system' | 'bot' | 'chat';
+          parsed: ReturnType<typeof parseMessageIdentity> | null;
+        }>,
+        botCount: 0,
+        participants: [] as ParticipantItem[],
+      };
+    }
+
+    const openParsed = parseMessageIdentity({
+      authorLogin: activeSession.author_login || 'author',
+      body: activeSession.body || '',
+      projectAgentId: activeProject?.agentId || '',
+    });
+
+    const participantMap = new Map<string, string>();
+    if (!openParsed.isBotMessage && openParsed.displayName && openParsed.displayName !== 'unknown') {
+      participantMap.set(openParsed.displayName, openParsed.visual.tone);
+    }
+
+    let botCount = 0;
+    const items = timeline.map((ev, idx) => {
+      const evKey = String(ev.event_uid || `ev-${idx}`);
+      const isSystem =
+        ev.event_type === 'system_wake' ||
+        ev.event_type === 'system_dispatch' ||
+        ev.event_type === 'system_ci';
+      if (isSystem) {
+        botCount += 1;
+        return { ev, evKey, kind: 'system' as const, parsed: null };
+      }
+      const parsed = parseMessageIdentity({
+        authorLogin: ev.author_login || 'unknown',
+        isBot: Boolean(ev.is_bot),
+        isSelf: Boolean(ev.is_self),
+        body: ev.body || '',
+        projectAgentId: activeProject?.agentId || '',
+      });
+      if (parsed.isBotMessage) {
+        botCount += 1;
+        return { ev, evKey, kind: 'bot' as const, parsed };
+      }
+      if (parsed.displayName && parsed.displayName !== 'unknown' && !participantMap.has(parsed.displayName)) {
+        participantMap.set(parsed.displayName, parsed.visual.tone);
+      }
+      return { ev, evKey, kind: 'chat' as const, parsed };
+    });
+
+    const participants: ParticipantItem[] = Array.from(participantMap.entries())
+      .slice(0, 6)
+      .map(([name, tone]) => ({ name, tone }));
+
+    return { openParsed, items, botCount, participants };
+  }, [activeProject?.agentId, activeSession, timeline]);
+
+  // Actions
+  const handleSelectSession = async (sessionKey: string) => {
+    if (activeSession?.session_key !== sessionKey) {
+      setSpeakerFilter('');
+      setExpandedBotIds({});
+    }
+    setGhConfirmPending(false);
+    setMobileView('detail');
+    setLoadingSession(true);
+    try {
+      await callAppTool('app_select_session', {
+        sessionKey,
+        refresh: false,
+        paneId: PANE_ID,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingSession(false);
+    }
+  };
+
+  const handleTriggerIssueWakeup = async (sessionKey: string) => {
+    try {
+      const res = await callAppTool('app_trigger_issue', { sessionKey });
+      const tr = res?.triggerResult;
+      if (tr?.routeMode === 'active-pane') {
+        showToast('已入队 active-pane，正在投递到当前对话...');
+        await pollLoop();
+      } else if (tr?.triggered) {
+        const modeTag = tr.simulated ? '示例模拟' : tr.routeMode;
+        showToast(`已唤醒 (${modeTag})${tr.conversationId ? ` -> ${tr.conversationId.slice(0, 8)}` : ''}`);
+      } else {
+        showToast(`未触发: ${tr?.detail || tr?.reason || 'unknown'}`);
+      }
+    } catch (err) {
+      showToast(`唤醒失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const saveGlobalSettings = React.useCallback(
+    async (patch: Partial<GlobalConfig>): Promise<boolean> => {
+      try {
+        const res = await callAppTool('app_save_global_settings', patch as Record<string, unknown>);
+        const hasWakePatch = typeof patch.wakeupEnabled === 'boolean';
+        const hasAutoWsPatch = typeof patch.autoRegisterWorkspace === 'boolean';
+        if (
+          (hasWakePatch && res?.config?.wakeupEnabled !== patch.wakeupEnabled) ||
+          (hasAutoWsPatch && res?.config?.autoRegisterWorkspace !== patch.autoRegisterWorkspace)
+        ) {
+          setLegacyServerDetected(true);
+          showToast('设置未生效：后台 MCP 服务进程仍为旧版本，请在插件管理中关闭再重新启用插件');
+          return false;
+        }
+        const keys = Object.keys(patch);
+        if (keys.length === 1 && hasWakePatch) {
+          showToast(patch.wakeupEnabled ? '已开启后台自动唤醒' : '已关闭自动唤醒（保留同步与手动唤醒）');
+        } else if (keys.length === 1 && hasAutoWsPatch) {
+          showToast(patch.autoRegisterWorkspace ? '已开启会话仓库自动识别' : '已关闭会话仓库自动识别');
+        } else {
+          showToast('偏好设置已保存');
+        }
+        return true;
+      } catch (err) {
+        showToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
+    },
+    [callAppTool, showToast]
+  );
+
+  const handleToggleMasterWakeup = async () => {
+    const next = !config?.wakeupEnabled;
+    await saveGlobalSettings({ wakeupEnabled: next });
+  };
+
+  const handleSyncAll = async () => {
+    setSyncingAll(true);
+    try {
+      await callAppTool('app_sync_now', { force: true, paneId: PANE_ID });
+      showToast('同步完成');
+    } catch (err) {
+      showToast(`同步失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSyncingAll(false);
+    }
+  };
+
+  const handleSyncProject = async (proj: ProjectConfig) => {
+    if (proj.isDemo) {
+      showToast('示例项目不可同步真实 GitHub');
+      return;
+    }
+    try {
+      await callAppTool('app_sync_now', { projectId: proj.id, force: true, paneId: PANE_ID });
+      showToast(`已同步 ${proj.repo}`);
+    } catch (err) {
+      showToast(`同步失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleAttachContextOnly = async () => {
+    if (!capabilities?.updateModelContext || !activeSession) return;
+    const recent = timeline
+      .slice(-8)
+      .map(
+        (ev) =>
+          `- [${ev.event_type}] ${ev.author_login}: ${String(ev.body || '').replace(/\s+/g, ' ').slice(0, 180)}`
+      )
+      .join('\n');
+    const brief = [
+      `GitHub ${activeSession.kind === 'pr' ? 'PR' : 'Issue'} ${activeSession.repo}#${activeSession.number}: ${activeSession.title}`,
+      `URL: ${activeSession.html_url}`,
+      `Labels: ${(activeSession.labels || []).map((l) => l.name).join(', ') || 'none'}`,
+      '',
+      recent || '(暂无评论)',
+    ].join('\n');
+    await mcpApp.updateModelContext({
+      content: [
+        { type: 'text', text: brief },
+        {
+          type: 'resource_link',
+          uri: `github-wakeup://session/${activeSession.repo}/${activeSession.number}`,
+          name: `${activeSession.repo}#${activeSession.number}`,
+          mimeType: 'text/plain',
+        },
+      ],
+    });
+    showToast(`已附带 ${activeSession.repo}#${activeSession.number} 上下文`);
+  };
+
+  const buildPayloadWithQuote = (text: string) => {
+    const clean = text.trim();
+    if (!composerQuote) return clean;
+    const quoted = composerQuote.rawBody
+      .split(/\r?\n/)
+      .slice(0, 3)
+      .map((l) => `> ${l}`)
+      .join('\n');
+    return `> @${composerQuote.author}：\n${quoted}\n\n${clean}`;
+  };
+
+  const handleSubmitComposer = async () => {
+    if (!activeSession) return;
+    const raw = composerValue.trim();
+    if (!raw) return;
+
+    if (composerMode === 'agent') {
+      if (!capabilities?.message) {
+        showToast('当前视图未关联左侧对话，请切换至「GitHub 评论」');
+        return;
+      }
+      const payload = buildPayloadWithQuote(raw);
+      const fullMsg = `[GitHub Wakeup] ${activeSession.repo} ${
+        activeSession.kind === 'pr' ? `PR #${activeSession.number}` : `#${activeSession.number}`
+      } | 本地讨论\n${payload}\n\nref: repo=${activeSession.repo} number=${activeSession.number} kind=${activeSession.kind} action=local_chat event=ui:${Date.now()}`;
+
+      if (capabilities?.updateModelContext) {
+        const recent = timeline
+          .slice(-8)
+          .map(
+            (ev) =>
+              `- [${ev.event_type}] ${ev.author_login}: ${String(ev.body || '').replace(/\s+/g, ' ').slice(0, 180)}`
+          )
+          .join('\n');
+        await mcpApp.updateModelContext({
+          content: [
+            {
+              type: 'text',
+              text: [
+                `GitHub ${activeSession.kind === 'pr' ? 'PR' : 'Issue'} ${activeSession.repo}#${activeSession.number}: ${activeSession.title}`,
+                `URL: ${activeSession.html_url}`,
+                recent || '(暂无评论)',
+              ].join('\n'),
+            },
+          ],
+        });
+      }
+      await mcpApp.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text: fullMsg }],
+      });
+      setComposerValue('');
+      setComposerQuote(null);
+      showToast('已发送给左侧对话 Agent（仅本地）');
+      return;
+    }
+
+    if (activeSession.source !== 'demo' && !ghConfirmPending) {
+      setGhConfirmPending(true);
+      if (ghConfirmTimerRef.current) clearTimeout(ghConfirmTimerRef.current);
+      ghConfirmTimerRef.current = setTimeout(() => setGhConfirmPending(false), 3500);
+      return;
+    }
+
+    if (ghConfirmTimerRef.current) clearTimeout(ghConfirmTimerRef.current);
+    setGhConfirmPending(false);
+    const body = buildPayloadWithQuote(raw);
+    try {
+      await callAppTool('app_reply_github', { sessionKey: activeSession.session_key, body });
+      setComposerValue('');
+      setComposerQuote(null);
+      showToast(activeSession.source === 'demo' ? '已在示例时间线添加评论' : '已发表评论到 GitHub');
+    } catch (err) {
+      showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleSetQuote = (author: string, rawBody: string) => {
+    const flat = stripHtmlAndMarkdownToPlain(rawBody, 72);
+    setComposerQuote({ author: author || 'author', rawBody, snippet: flat });
+  };
+
+  const handleScanWorkspace = async (scanPath?: string): Promise<boolean> => {
+    try {
+      const res = await callAppTool('app_scan_workspace', {
+        workspacePath: scanPath,
+        force: true,
+      });
+      const summary = res?.scanSummary;
+      if (summary?.reason === 'invalid_path') {
+        showToast('路径不存在、非目录，或禁止扫描根目录与主目录');
+        return false;
+      }
+      const cnt = summary?.detectedRepos?.length || 0;
+      const reg = summary?.registeredCount || 0;
+      if (cnt > 0) {
+        showToast(
+          reg > 0
+            ? `已扫描并新增 ${reg} 个 GitHub 仓库（共探测 ${cnt} 个）`
+            : `已确认 ${cnt} 个 GitHub 仓库（已在监控列表中）`
+        );
+        return true;
+      }
+      if (!scanPath) {
+        setSheetTab('general');
+        setSheetOpen(true);
+        showToast('当前未探测到可用工作区目录，请在下方输入本地路径手动扫描');
+      } else {
+        showToast('未在该目录或其下一级子目录发现 GitHub Git 仓库');
+      }
+      return false;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/app_scan_workspace|unknown tool|not found/i.test(msg)) {
+        setLegacyServerDetected(true);
+        showToast('当前后台 MCP 服务为旧版，请在插件管理中停用再启用 GitHub Wakeup 后重试');
+      } else {
+        showToast(`扫描失败: ${msg}`);
+      }
+      return false;
+    }
+  };
+
+  const handleQuickPatchProject = async (
+    project: Partial<ProjectConfig> & { id: string; repo: string },
+    okMsg = '仓库唤醒规则已更新'
+  ): Promise<boolean> => {
+    try {
+      await callAppTool('app_upsert_project', { project });
+      showToast(okMsg);
+      return true;
+    } catch (err) {
+      showToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  };
+
+  const handleRefreshDiagnostics = React.useCallback(
+    async (
+      tplOpts: {
+        agentId?: string;
+        defaultReviewer?: string;
+        prInboxNumber?: number;
+        watchWorkflow?: boolean;
+      } = {}
+    ) => {
+      try {
+        const res = (await callAppTool('app_get_diagnostics', tplOpts, {
+          applyPayload: false,
+        })) as DiagnosticsPayload | undefined;
+        if (res) {
+          setDiagnostics(res);
+          if (res.ghAuth) setGhAuth(res.ghAuth);
+          if (res.agentApi) setAgentApi(res.agentApi);
+          if (res.sidecar) setSidecar(res.sidecar);
+        }
+      } catch (err) {
+        showToast(`检测失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [callAppTool, showToast]
+  );
+
+  // Derived flags for banners & status dot
+  const wakeOn = Boolean(config?.wakeupEnabled);
+  const hasAuthErr = Boolean(ghAuth && ghAuth.ok === false);
+  const isTransientAuthErr = Boolean(hasAuthErr && ghAuth?.transient);
+  const isAuthLikeError = (msg?: string) =>
+    /Failed to log in to github\.com|gh auth status|连接 GitHub 临时中断/i.test(String(msg || ''));
+  const effectiveSidecarErr =
+    sidecar?.lastError && !(ghAuth?.ok && isAuthLikeError(sidecar.lastError))
+      ? sidecar.lastError
+      : '';
+  const isTransientSidecarErr = Boolean(
+    effectiveSidecarErr &&
+      /连接 GitHub 临时中断|unexpected EOF|timed out|i\/o timeout/i.test(effectiveSidecarErr)
+  );
+  const hasDiagErr = Boolean(!isDemoActive && projects.length > 0 && (effectiveSidecarErr || hasAuthErr));
+  const diagBannerTransient = hasAuthErr ? isTransientAuthErr : isTransientSidecarErr;
+  const serverOutdated =
+    legacyServerDetected ||
+    Boolean(serverBootVersion && serverBootVersion !== CLIENT_UI_VERSION) ||
+    Boolean(serverBootVersion && serverPluginVersion && serverBootVersion !== serverPluginVersion);
+  const uiOutdated =
+    !serverOutdated && Boolean(serverPluginVersion && serverPluginVersion !== CLIENT_UI_VERSION);
+  const pollNote = sidecar?.lastPollAt
+    ? `上次同步 ${formatRelativeTime(sidecar.lastPollAt)}`
+    : sidecar?.status || '待机';
+
+  const sidebarVisible = isMobile ? mobileView === 'list' : !sidebarCollapsed;
+  const detailVisible = isMobile ? mobileView === 'detail' : true;
+  const collapseComments = config?.collapseBotNoise !== false;
+
+  const isBooting = bootPhase === 'connecting' || bootPhase === 'loading';
+  const showTopProgress = isBooting || syncingAll || loadingSession;
+
+  return (
+    <TooltipProvider delayDuration={300}>
+      <div className="flex h-screen w-full flex-col overflow-hidden bg-background text-foreground">
+        {/* Topbar (44px single row) */}
+        <header className="relative flex h-11 shrink-0 items-center justify-between gap-2 border-b bg-background px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            {!isMobile && (
+              <Button
+                variant="ghost"
+                size="icon"
+                title="收起或展开左侧列表"
+                aria-label="收起或展开左侧列表"
+                onClick={() => setSidebarCollapsed((prev) => !prev)}
+              >
+                <PanelLeft className="h-4 w-4" />
+              </Button>
+            )}
+            <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border bg-muted text-foreground">
+              <GitBranch className="h-3.5 w-3.5" />
+            </span>
+            <span className="truncate text-[13px] font-semibold tracking-tight">GitHub Wakeup</span>
+            {isBooting ? (
+              <span className="inline-flex h-6 items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-muted/50 px-2.5 text-[11.5px] font-medium text-muted-foreground">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>{bootPhase === 'connecting' ? '连接中...' : '加载中...'}</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={handleToggleMasterWakeup}
+                title={`点击切换全局自动唤醒开关 | Sidecar: ${sidecar?.running ? '在线' : '未运行'} (${pollNote})`}
+                className={cn(
+                  'inline-flex h-6 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors',
+                  wakeOn
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 font-semibold dark:text-emerald-300'
+                    : 'border-border bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground'
+                )}
+              >
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 rounded-full',
+                    effectiveSidecarErr
+                      ? isTransientSidecarErr
+                        ? 'bg-amber-500'
+                        : 'bg-red-500'
+                      : wakeOn && sidecar?.running
+                        ? 'bg-emerald-500'
+                        : wakeOn
+                          ? 'bg-amber-500'
+                          : 'bg-zinc-400'
+                  )}
+                />
+                <span>{wakeOn ? '自动唤醒: 开' : '自动唤醒: 关'}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              variant="ghost"
+              size="icon"
+              title="立即同步全部启用项目"
+              aria-label="立即同步"
+              onClick={handleSyncAll}
+            >
+              <RefreshCw className={cn('h-4 w-4', syncingAll && 'animate-spin')} />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              title="添加监控仓库"
+              aria-label="添加项目"
+              onClick={() => {
+                setSheetTab('projects');
+                setEditingProject(null);
+                setProjectFormOpen(true);
+                setSheetOpen(true);
+              }}
+            >
+              <Plus className="h-4 w-4" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="relative"
+              title="设置、唤醒规则与诊断"
+              aria-label="设置"
+              onClick={() => {
+                setSheetTab('general');
+                setSheetOpen(true);
+              }}
+            >
+              <Settings className="h-4 w-4" />
+              {hasDiagErr && (
+                <span
+                  className={cn(
+                    'absolute right-1 top-1 h-1.5 w-1.5 rounded-full ring-1 ring-background',
+                    diagBannerTransient ? 'bg-amber-500' : 'bg-red-500'
+                  )}
+                />
+              )}
+            </Button>
+          </div>
+          {showTopProgress && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-muted/60">
+              <div className="gw-progress-bar h-full w-2/5 rounded-full bg-foreground/55" />
+            </div>
+          )}
+        </header>
+
+        {/* Conditional Slim Banners */}
+        {!isBooting && (serverOutdated || uiOutdated) && (
+          <div className="flex min-h-[30px] shrink-0 items-center justify-between gap-2 border-b bg-amber-500/12 px-3 py-1 text-[11.5px] text-amber-800 dark:text-amber-300">
+            <span className="truncate">
+              {serverOutdated
+                ? `后台 MCP 服务进程仍为旧版本${serverBootVersion ? ` (v${serverBootVersion})` : ''}，当前界面为 v${CLIENT_UI_VERSION}；请在插件管理中停用后再重新启用「GitHub Wakeup」（或重启 Antigravity）以刷新后端。`
+                : `插件已更新至 v${serverPluginVersion}（当前页面为 v${CLIENT_UI_VERSION}），请关闭标签后重新打开以加载最新界面。`}
+            </span>
+          </div>
+        )}
+
+        {!isBooting && hasDiagErr && (
+          <div
+            className={cn(
+              'flex min-h-[30px] shrink-0 items-center justify-between gap-2 border-b px-3 py-1 text-[11.5px]',
+              diagBannerTransient
+                ? 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
+                : 'bg-red-500/10 text-red-700 dark:text-red-300'
+            )}
+          >
+            <span
+              className="truncate"
+              title={
+                hasAuthErr ? ghAuth?.summary || '' : effectiveSidecarErr
+              }
+            >
+              {hasAuthErr
+                ? isTransientAuthErr
+                  ? ghAuth?.summary
+                  : `gh CLI 鉴权异常：${ghAuth?.summary}`
+                : `Sidecar 同步告警：${effectiveSidecarErr}`}
+            </span>
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setSheetTab('general');
+                setSheetOpen(true);
+              }}
+            >
+              查看诊断
+            </Button>
+          </div>
+        )}
+
+        {!isBooting && isDemoActive && (
+          <div className="flex min-h-[30px] shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-muted/50 px-3 py-1 text-[11.5px] text-muted-foreground">
+            <span className="truncate">
+              示例数据（仅本地预览，不会触发真实 GitHub 或 Agent 调用）
+            </span>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={async () => {
+                  const res = await callAppTool('app_demo_action', {
+                    action: 'simulate_wakeup',
+                    sessionKey: activeSession?.session_key,
+                  });
+                  if (res?.demoActionResult?.routeMode === 'active-pane') await pollLoop();
+                  showToast('已模拟一次示例唤醒事件');
+                }}
+              >
+                模拟唤醒
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  setSheetTab('projects');
+                  setEditingProject(null);
+                  setProjectFormOpen(true);
+                  setSheetOpen(true);
+                }}
+              >
+                添加仓库
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={async () => {
+                  await callAppTool('app_demo_action', { action: 'clear_demo' });
+                  showToast('已退出示例模式');
+                }}
+              >
+                退出示例
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Main Workspace Split */}
+        {isBooting ? (
+          <StartupSkeleton
+            phase={bootPhase === 'connecting' ? 'connecting' : 'loading'}
+            slow={bootSlow}
+            isMobile={isMobile}
+            onRetry={handleRetryBootstrap}
+          />
+        ) : bootPhase === 'error' && !config ? (
+          <Empty className="m-auto border-none">
+            <EmptyHeader>
+              <EmptyMedia variant="icon" className="bg-destructive/10 text-destructive">
+                <AlertTriangle />
+              </EmptyMedia>
+              <EmptyTitle className="text-destructive">初始化异常</EmptyTitle>
+              <EmptyDescription className="text-xs">{initError || '无法连接插件服务'}</EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>
+              <Button variant="outline" size="sm" onClick={handleRetryBootstrap}>
+                <RotateCcw className="h-3.5 w-3.5" />
+                重新连接
+              </Button>
+            </EmptyContent>
+          </Empty>
+        ) : (
+        <div className="gw-content-reveal relative flex min-h-0 flex-1 overflow-hidden">
+          <SessionSidebar
+            visible={sidebarVisible}
+            projects={projects}
+            scopedProjects={scopedProjects}
+            allSourceSessions={allSourceSessions}
+            filteredSessions={filteredSessions}
+            activeSessionKey={activeSession?.session_key || null}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            scopeMode={scopeMode}
+            onScopeChange={(m) => {
+              setScopeMode(m);
+              setScopeManuallySet(true);
+            }}
+            filterChip={filterChip}
+            onFilterChipChange={setFilterChip}
+            typeFilter={typeFilter}
+            onTypeFilterChange={setTypeFilter}
+            hasLegacyWakeAgents={hasLegacyWakeAgents}
+            legacyWakeAgentIds={legacyWakeAgentIds}
+            onSelectSession={handleSelectSession}
+            onSyncProject={handleSyncProject}
+            onConfigureProject={(proj) => {
+              setSheetTab('projects');
+              if (!proj.isDemo) {
+                setEditingProject(proj);
+                setProjectFormOpen(true);
+              } else {
+                setProjectFormOpen(false);
+                showToast('示例项目不可编辑，请添加真实仓库');
+              }
+              setSheetOpen(true);
+            }}
+            onTogglePin={(s) => callAppTool('app_mark_session', { sessionKey: s.session_key, pinned: !s.pinned })}
+            onToggleRead={(s) =>
+              callAppTool('app_mark_session', { sessionKey: s.session_key, markRead: s.unread_count > 0 })
+            }
+            onToggleMute={(s) => callAppTool('app_mark_session', { sessionKey: s.session_key, muted: !s.muted })}
+            onScanWorkspace={() => handleScanWorkspace(undefined)}
+            onAddManualRepo={() => {
+              setSheetTab('projects');
+              setEditingProject(null);
+              setProjectFormOpen(true);
+              setSheetOpen(true);
+            }}
+            onOpenLegacyImport={() => {
+              setSheetTab('projects');
+              setLegacyOpenDefault(true);
+              setSheetOpen(true);
+            }}
+            onRestoreDemo={async () => {
+              await callAppTool('app_demo_action', { action: 'restore_demo' });
+              showToast('已恢复示例数据');
+            }}
+          />
+
+          {/* Right Conversation Panel */}
+          <section
+            className={cn(
+              'min-h-0 min-w-0 flex-1 flex-col bg-background',
+              detailVisible ? 'flex' : 'hidden'
+            )}
+          >
+            {!activeSession || !parsedThread.openParsed ? (
+              <Empty className="m-auto border-none">
+                {initError ? (
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon" className="bg-destructive/10 text-destructive">
+                      <AlertTriangle />
+                    </EmptyMedia>
+                    <EmptyTitle className="text-destructive">初始化异常</EmptyTitle>
+                    <EmptyDescription className="text-xs">{initError}</EmptyDescription>
+                  </EmptyHeader>
+                ) : (
+                  <>
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <MessageSquareDashed />
+                      </EmptyMedia>
+                      <EmptyTitle>选择一个 Issue 或 Pull Request</EmptyTitle>
+                      <EmptyDescription className="text-xs">
+                        在左侧列表查看最近动态，或添加当前工作区的 GitHub 仓库开始同步。
+                      </EmptyDescription>
+                    </EmptyHeader>
+                    {!isDemoActive && (!config?.projects || config.projects.length === 0) && (
+                      <EmptyContent>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={async () => {
+                            await callAppTool('app_demo_action', { action: 'restore_demo' });
+                            showToast('已恢复示例数据');
+                          }}
+                        >
+                          恢复示例数据
+                        </Button>
+                      </EmptyContent>
+                    )}
+                  </>
+                )}
+              </Empty>
+            ) : (
+              <div className="flex min-h-0 flex-1 flex-col">
+                <ConversationHeader
+                  session={activeSession}
+                  project={activeProject}
+                  totalProjects={projects.length}
+                  participants={parsedThread.participants}
+                  speakerFilter={speakerFilter}
+                  onToggleSpeakerFilter={(name) =>
+                    setSpeakerFilter((prev) => (prev === name ? '' : name))
+                  }
+                  botCount={parsedThread.botCount}
+                  collapseBots={collapseBots}
+                  onToggleBots={() => {
+                    setCollapseBots((prev) => !prev);
+                    setExpandedBotIds({});
+                  }}
+                  collapseHtmlComments={collapseComments}
+                  onToggleHtmlComments={(checked) =>
+                    callAppTool('app_save_global_settings', { collapseBotNoise: checked }).then(() => {})
+                  }
+                  onBackMobile={() => setMobileView('list')}
+                  onCopyText={copyTextSafe}
+                  onWakeIssue={() => handleTriggerIssueWakeup(activeSession.session_key)}
+                  onOpenGitHub={() => {
+                    if (activeSession.html_url) openExternalUrl(activeSession.html_url);
+                  }}
+                  onRefreshSession={async () => {
+                    setLoadingSession(true);
+                    try {
+                      await callAppTool('app_select_session', {
+                        sessionKey: activeSession.session_key,
+                        refresh: true,
+                        paneId: PANE_ID,
+                      });
+                      showToast('已同步最新详情');
+                    } catch (err) {
+                      showToast(`同步失败: ${err instanceof Error ? err.message : String(err)}`);
+                    } finally {
+                      setLoadingSession(false);
+                    }
+                  }}
+                  onTogglePin={() =>
+                    callAppTool('app_mark_session', {
+                      sessionKey: activeSession.session_key,
+                      pinned: !activeSession.pinned,
+                    }).then(() => {})
+                  }
+                  onToggleRead={() =>
+                    callAppTool('app_mark_session', {
+                      sessionKey: activeSession.session_key,
+                      markRead: activeSession.unread_count > 0,
+                    }).then(() => {})
+                  }
+                  onToggleMute={() =>
+                    callAppTool('app_mark_session', {
+                      sessionKey: activeSession.session_key,
+                      muted: !activeSession.muted,
+                    }).then(() => {})
+                  }
+                  onSaveBinding={async (convId) => {
+                    await callAppTool('app_bind_issue_session', {
+                      sessionKey: activeSession.session_key,
+                      conversationId: convId,
+                    });
+                    showToast('会话关联已更新');
+                  }}
+                  onChangeRouteOverride={async (routeMode) => {
+                    await callAppTool('app_mark_session', {
+                      sessionKey: activeSession.session_key,
+                      routeModeOverride: VALID_MODES.includes(routeMode) ? routeMode : '',
+                    });
+                    showToast('已更新该条目路由策略');
+                  }}
+                />
+
+                {/* shadcn/ui AI Elements MessageScroller Viewport */}
+                <MessageScrollerProvider
+                  key={activeSession.session_key}
+                  autoScroll
+                  defaultScrollPosition="start"
+                  scrollEdgeThreshold={48}
+                >
+                  <MessageScroller className="min-h-0 flex-1">
+                    <MessageScrollerViewport
+                      aria-label="GitHub 会话消息"
+                      className="px-4 pb-8 pt-4 sm:px-6"
+                    >
+                      <MessageScrollerContent className="mx-auto w-full max-w-[780px] gap-4">
+                        <MessageScrollerItem messageId={`open-${activeSession.session_key}`}>
+                          <OpeningContextCard
+                            session={activeSession}
+                            openParsed={parsedThread.openParsed}
+                            collapseHtmlComments={collapseComments}
+                            onOpenLink={openExternalUrl}
+                            onQuote={handleSetQuote}
+                            onCopy={copyTextSafe}
+                          />
+                        </MessageScrollerItem>
+
+                        {(() => {
+                          type ParsedItem = (typeof parsedThread.items)[number];
+                          const blocks: React.ReactNode[] = [];
+                          let prevChatSig = '';
+                          let traceRun: ParsedItem[] = [];
+
+                          const renderToolRow = (item: ParsedItem) => {
+                            const { ev, evKey, kind, parsed } = item;
+                            if (kind === 'system') {
+                              const meta = (ev.metadata || {}) as Record<string, unknown>;
+                              const sysTarget =
+                                ev.wake_markers?.[0]?.id || String(meta.targetId || '');
+                              const sev =
+                                ev.event_type === 'system_ci' && meta.conclusion === 'failure'
+                                  ? 'err'
+                                  : ev.event_type === 'system_wake'
+                                    ? 'warn'
+                                    : meta.status === 'sent' || meta.conclusion === 'success'
+                                      ? 'ok'
+                                      : 'neutral';
+                              const pillCode = ev.wake_markers?.[0]
+                                ? `${ev.wake_markers[0].id}:${ev.wake_markers[0].delivery}`
+                                : meta.conversationId
+                                  ? String(meta.conversationId).slice(0, 12)
+                                  : '';
+                              const sysName =
+                                ev.event_type === 'system_wake'
+                                  ? 'GitHub Action'
+                                  : ev.event_type === 'system_ci'
+                                    ? 'CI Workflow'
+                                    : 'Wakeup 投递';
+                              const isOpen = !collapseBots || Boolean(expandedBotIds[evKey]);
+
+                              return (
+                                <ToolTraceRow
+                                  key={evKey}
+                                  eventType={ev.event_type}
+                                  name={sysName}
+                                  recipient={sysTarget}
+                                  severity={sev}
+                                  summary={stripHtmlAndMarkdownToPlain(ev.body || '', 96)}
+                                  bodyText={ev.body || ''}
+                                  rawBodyForCopy={ev.body || ''}
+                                  htmlUrl={ev.html_url}
+                                  pillCode={pillCode}
+                                  createdAtMs={ev.created_at_ms}
+                                  isOpen={isOpen}
+                                  onToggleOpen={(open) =>
+                                    setExpandedBotIds((prev) => ({ ...prev, [evKey]: open }))
+                                  }
+                                  collapseHtmlComments={collapseComments}
+                                  onOpenLink={openExternalUrl}
+                                  onCopy={copyTextSafe}
+                                />
+                              );
+                            }
+
+                            if (kind === 'bot' && parsed) {
+                              const isOpen = !collapseBots || Boolean(expandedBotIds[evKey]);
+                              return (
+                                <ToolTraceRow
+                                  key={evKey}
+                                  eventType={ev.event_type}
+                                  name={parsed.displayName}
+                                  recipient={parsed.recipient}
+                                  intent={parsed.intent}
+                                  intentTone={parsed.intentTone}
+                                  severity={parsed.botSeverity}
+                                  summary={parsed.summary}
+                                  bodyText={collapseComments ? parsed.cleanBody : ev.body || ''}
+                                  rawBodyForCopy={ev.body || ''}
+                                  htmlUrl={ev.html_url}
+                                  createdAtMs={ev.created_at_ms}
+                                  isOpen={isOpen}
+                                  onToggleOpen={(open) =>
+                                    setExpandedBotIds((prev) => ({ ...prev, [evKey]: open }))
+                                  }
+                                  collapseHtmlComments={collapseComments}
+                                  onOpenLink={openExternalUrl}
+                                  onQuote={() => handleSetQuote(parsed.displayName, ev.body || '')}
+                                  onCopy={copyTextSafe}
+                                />
+                              );
+                            }
+                            return null;
+                          };
+
+                          const flushTraceRun = () => {
+                            if (traceRun.length === 0) return;
+                            const firstKey = traceRun[0].evKey;
+                            const runItems = traceRun;
+                            traceRun = [];
+                            blocks.push(
+                              <MessageScrollerItem
+                                key={`trace-${firstKey}`}
+                                messageId={`trace-${firstKey}`}
+                              >
+                                <Trace className="gap-1.5">{runItems.map(renderToolRow)}</Trace>
+                              </MessageScrollerItem>
+                            );
+                          };
+
+                          for (const item of parsedThread.items) {
+                            if (item.kind === 'system' || item.kind === 'bot') {
+                              prevChatSig = '';
+                              traceRun.push(item);
+                              continue;
+                            }
+                            flushTraceRun();
+                            const { ev, evKey, parsed } = item;
+                            if (!parsed) continue;
+                            const sig = `${parsed.isMine ? '1' : '0'}:${parsed.displayName}:${parsed.recipient}`;
+                            const grouped = prevChatSig === sig;
+                            prevChatSig = sig;
+                            const dimmed =
+                              Boolean(speakerFilter) &&
+                              parsed.displayName !== speakerFilter &&
+                              parsed.recipient !== speakerFilter;
+
+                            blocks.push(
+                              <MessageScrollerItem
+                                key={evKey}
+                                messageId={evKey}
+                                scrollAnchor={Boolean(parsed.isMine)}
+                                className={grouped ? '-mt-2.5' : undefined}
+                              >
+                                <ChatMessageRow
+                                  event={ev}
+                                  parsed={parsed}
+                                  grouped={grouped}
+                                  dimmed={dimmed}
+                                  collapseHtmlComments={collapseComments}
+                                  onOpenLink={openExternalUrl}
+                                  onQuote={handleSetQuote}
+                                  onCopy={copyTextSafe}
+                                />
+                              </MessageScrollerItem>
+                            );
+                          }
+                          flushTraceRun();
+                          return blocks;
+                        })()}
+                      </MessageScrollerContent>
+                    </MessageScrollerViewport>
+                    <MessageScrollerButton
+                      direction="end"
+                      variant="outline"
+                      size="icon-sm"
+                      className="rounded-full shadow-md"
+                      aria-label="滚动到底部"
+                      title="滚动到最新消息"
+                    />
+                  </MessageScroller>
+                </MessageScrollerProvider>
+
+                {/* Floating PromptInput */}
+                <PromptInput
+                  activeSession={activeSession}
+                  mode={composerMode}
+                  onModeChange={(m) => {
+                    setComposerMode(m);
+                    setGhConfirmPending(false);
+                  }}
+                  value={composerValue}
+                  onChange={setComposerValue}
+                  quote={composerQuote}
+                  onClearQuote={() => setComposerQuote(null)}
+                  canMessageHost={Boolean(capabilities?.message)}
+                  canUpdateContext={Boolean(capabilities?.updateModelContext)}
+                  ghConfirmPending={ghConfirmPending}
+                  onAttachContext={handleAttachContextOnly}
+                  onSubmit={handleSubmitComposer}
+                />
+              </div>
+            )}
+          </section>
+        </div>
+        )}
+
+        {/* Radix Sheet Settings Drawer */}
+        <SettingsSheet
+          open={sheetOpen}
+          onOpenChange={(v) => {
+            setSheetOpen(v);
+            if (!v) setLegacyOpenDefault(false);
+          }}
+          tab={sheetTab}
+          onTabChange={setSheetTab}
+          config={config}
+          activeWorkspace={activeWorkspace}
+          lastDetectedWorkspace={lastDetectedWorkspace}
+          serverOutdated={serverOutdated}
+          serverVersion={serverBootVersion}
+          clientVersion={CLIENT_UI_VERSION}
+          sidecar={sidecar}
+          ghAuth={ghAuth}
+          agentApi={agentApi}
+          diagnostics={diagnostics}
+          wakeupLogs={wakeupLogs}
+          editingProject={editingProject}
+          projectFormOpen={projectFormOpen}
+          onOpenProjectForm={(proj) => {
+            setEditingProject(proj);
+            setProjectFormOpen(true);
+          }}
+          onCloseProjectForm={() => {
+            setProjectFormOpen(false);
+            setEditingProject(null);
+          }}
+          legacyOpenByDefault={legacyOpenDefault}
+          importPreview={importPreview}
+          onClearImportPreview={() => setImportPreview(null)}
+          onSaveGlobal={saveGlobalSettings}
+          onScanWorkspace={handleScanWorkspace}
+          onQuickPatchProject={handleQuickPatchProject}
+          onRefreshDiagnostics={handleRefreshDiagnostics}
+          onUpsertProject={async (project) => {
+            try {
+              await callAppTool('app_upsert_project', { project });
+              setProjectFormOpen(false);
+              setEditingProject(null);
+              showToast('项目配置已保存');
+            } catch (err) {
+              showToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onRemoveProject={async (projectId, repo) => {
+            await callAppTool('app_remove_project', { projectId });
+            showToast(`已移除 ${repo}`);
+          }}
+          onToggleProjectWakeup={async (projectId, wakeupEnabled) => {
+            await callAppTool('app_toggle_project_flag', { projectId, wakeupEnabled });
+          }}
+          onSyncProject={handleSyncProject}
+          onPreviewImport={async (agentId) => {
+            const preview = (await callAppTool(
+              'app_preview_wake_agent_import',
+              { agentId },
+              { applyPayload: false }
+            )) as unknown as ImportPreviewPayload;
+            setImportPreview(preview);
+          }}
+          onApplyImport={async (agentId) => {
+            try {
+              await callAppTool('app_apply_wake_agent_import', {
+                agentId,
+                routeMode: 'active-pane',
+                enableHeartbeat: false,
+                inheritHandled: true,
+              });
+              setImportPreview(null);
+              showToast('已导入配置（未改动原文件）');
+            } catch (err) {
+              showToast(`导入失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onRetryWakeupLog={async (logId) => {
+            try {
+              await callAppTool('app_retry_wakeup_log', { logId });
+              showToast('已重试投递');
+            } catch (err) {
+              showToast(`重试失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onClearWakeupLogs={async () => {
+            await callAppTool('app_clear_wakeup_logs', {});
+            showToast('已清空日志');
+          }}
+          onCopyText={copyTextSafe}
+        />
+
+        {toastMsg && (
+          <div className="pointer-events-none fixed bottom-4 right-4 z-[60] rounded-lg bg-primary px-3 py-2 text-xs font-medium text-primary-foreground shadow-lg">
+            {toastMsg}
+          </div>
+        )}
+      </div>
+    </TooltipProvider>
+  );
+}

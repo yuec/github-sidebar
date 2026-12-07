@@ -1,0 +1,510 @@
+import * as React from 'react';
+import {
+  BellOff,
+  CheckCircle2,
+  ChevronRight,
+  CircleDot,
+  GitMerge,
+  GitPullRequest,
+  GitPullRequestClosed,
+  GitPullRequestDraft,
+  Link2,
+  Mail,
+  MailOpen,
+  Pin,
+  RefreshCw,
+  Search,
+  Settings2,
+  X,
+} from 'lucide-react';
+import { parseMessageIdentity, stripHtmlAndMarkdownToPlain } from '../message-parser.mjs';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { formatShortRelativeTime } from '@/lib/time';
+import type { ProjectConfig, SessionItem } from '@/lib/types';
+import { cn } from '@/lib/utils';
+
+function SessionKindIcon({ session }: { session: SessionItem }) {
+  if (session.kind === 'pr') {
+    if (session.is_merged) {
+      return <GitMerge className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />;
+    }
+    if (session.state === 'closed') {
+      return <GitPullRequestClosed className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />;
+    }
+    if (session.is_draft) {
+      return <GitPullRequestDraft className="h-3.5 w-3.5 text-muted-foreground" />;
+    }
+    return <GitPullRequest className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />;
+  }
+  if (session.state === 'closed') {
+    return <CheckCircle2 className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />;
+  }
+  return <CircleDot className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />;
+}
+
+export interface SessionSidebarProps {
+  visible: boolean;
+  projects: ProjectConfig[];
+  scopedProjects: ProjectConfig[];
+  allSourceSessions: SessionItem[];
+  filteredSessions: SessionItem[];
+  activeSessionKey: string | null;
+  searchQuery: string;
+  onSearchChange: (q: string) => void;
+  scopeMode: 'current' | 'all';
+  onScopeChange: (mode: 'current' | 'all') => void;
+  filterChip: 'all' | 'pending' | 'unread';
+  onFilterChipChange: (chip: 'all' | 'pending' | 'unread') => void;
+  typeFilter: 'all' | 'pr' | 'issue' | 'closed';
+  onTypeFilterChange: (tf: 'all' | 'pr' | 'issue' | 'closed') => void;
+  hasLegacyWakeAgents: boolean;
+  legacyWakeAgentIds: string[];
+  onSelectSession: (sessionKey: string) => void;
+  onSyncProject: (proj: ProjectConfig) => void;
+  onConfigureProject: (proj: ProjectConfig) => void;
+  onTogglePin: (session: SessionItem) => void;
+  onToggleRead: (session: SessionItem) => void;
+  onToggleMute: (session: SessionItem) => void;
+  onScanWorkspace: () => void;
+  onAddManualRepo: () => void;
+  onOpenLegacyImport: () => void;
+  onRestoreDemo: () => void;
+}
+
+export function SessionSidebar({
+  visible,
+  projects,
+  scopedProjects,
+  allSourceSessions,
+  filteredSessions,
+  activeSessionKey,
+  searchQuery,
+  onSearchChange,
+  scopeMode,
+  onScopeChange,
+  filterChip,
+  onFilterChipChange,
+  typeFilter,
+  onTypeFilterChange,
+  hasLegacyWakeAgents,
+  legacyWakeAgentIds,
+  onSelectSession,
+  onSyncProject,
+  onConfigureProject,
+  onTogglePin,
+  onToggleRead,
+  onToggleMute,
+  onScanWorkspace,
+  onAddManualRepo,
+  onOpenLegacyImport,
+  onRestoreDemo,
+}: SessionSidebarProps) {
+  const [collapsedProjects, setCollapsedProjects] = React.useState<Record<string, boolean>>({});
+
+  const hasCurrent = projects.some((p) => p.isCurrentWorkspace);
+  const showScope = hasCurrent && projects.length > 1;
+
+  const scopedIds = React.useMemo(() => new Set(scopedProjects.map((p) => p.id)), [scopedProjects]);
+  const scopedSessions = React.useMemo(
+    () => allSourceSessions.filter((s) => scopedIds.has(s.project_id)),
+    [allSourceSessions, scopedIds]
+  );
+
+  const typedSessions = React.useMemo(
+    () =>
+      scopedSessions.filter((s) => {
+        if (typeFilter === 'pr') return s.kind === 'pr';
+        if (typeFilter === 'issue') return s.kind === 'issue';
+        if (typeFilter === 'closed') return s.state === 'closed';
+        return true;
+      }),
+    [scopedSessions, typeFilter]
+  );
+
+  const pendingCount = typedSessions.filter((s) => s.pending_wakeup && s.state === 'open').length;
+  const unreadCount = typedSessions.filter((s) => s.unread_count > 0).length;
+
+  const typeCounts = React.useMemo(
+    () => ({
+      all: scopedSessions.length,
+      pr: scopedSessions.filter((s) => s.kind === 'pr').length,
+      issue: scopedSessions.filter((s) => s.kind === 'issue').length,
+      closed: scopedSessions.filter((s) => s.state === 'closed').length,
+    }),
+    [scopedSessions]
+  );
+
+  const toggleProjectCollapsed = (projectId: string) => {
+    setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
+  };
+
+  let renderedProjectCount = 0;
+
+  return (
+    <aside
+      className={cn(
+        'min-h-0 w-full shrink-0 flex-col border-sidebar-border bg-sidebar min-[780px]:w-[280px] min-[780px]:border-r',
+        visible ? 'flex' : 'hidden'
+      )}
+    >
+      {/* Controls */}
+      <div className="shrink-0 space-y-2 border-b border-sidebar-border p-2.5">
+        <div className="relative flex items-center">
+          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-muted-foreground" />
+          <Input
+            value={searchQuery}
+            onChange={(e) => onSearchChange(e.target.value)}
+            placeholder="搜索 #编号、标题、评论..."
+            className="h-8 bg-background pl-8 pr-7 text-xs"
+          />
+          {searchQuery.trim() && (
+            <button
+              type="button"
+              aria-label="清空搜索"
+              onClick={() => onSearchChange('')}
+              className="absolute right-2 cursor-pointer text-muted-foreground hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {showScope && (
+          <Tabs value={scopeMode} onValueChange={(v) => onScopeChange(v as 'current' | 'all')}>
+            <TabsList className="grid w-full grid-cols-2">
+              <TabsTrigger value="current">当前仓库</TabsTrigger>
+              <TabsTrigger value="all">全部 ({projects.length})</TabsTrigger>
+            </TabsList>
+          </Tabs>
+        )}
+
+        {/* Single-row Filter Bar */}
+        <div className="flex items-center justify-between gap-1.5">
+          <Tabs
+            value={filterChip}
+            onValueChange={(v) => onFilterChipChange(v as 'all' | 'pending' | 'unread')}
+            className="min-w-0 flex-1"
+          >
+            <TabsList className="grid w-full grid-cols-3">
+              <TabsTrigger value="all" className="px-1.5 text-[11px]">
+                全部
+              </TabsTrigger>
+              <TabsTrigger value="pending" className="px-1.5 text-[11px]">
+                {pendingCount > 0 ? `待处理 ${pendingCount}` : '待处理'}
+              </TabsTrigger>
+              <TabsTrigger value="unread" className="px-1.5 text-[11px]">
+                {unreadCount > 0 ? `未读 ${unreadCount}` : '未读'}
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+
+          <Select
+            value={typeFilter}
+            onValueChange={(v) => onTypeFilterChange(v as 'all' | 'pr' | 'issue' | 'closed')}
+          >
+            <SelectTrigger className="h-7 w-auto min-w-[78px] shrink-0 px-2 text-[11px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent align="end">
+              <SelectItem value="all">
+                {typeCounts.all > 0 ? `全部 (${typeCounts.all})` : '全部'}
+              </SelectItem>
+              <SelectItem value="pr">PR ({typeCounts.pr})</SelectItem>
+              <SelectItem value="issue">Issue ({typeCounts.issue})</SelectItem>
+              <SelectItem value="closed">已关闭 ({typeCounts.closed})</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      {/* Session Groups */}
+      <div className="flex-1 overflow-y-auto px-1.5 pb-4 pt-1.5">
+        {projects.length === 0 ? (
+          <div className="m-1.5 space-y-2.5 rounded-xl border bg-background p-3.5">
+            <div className="text-[13px] font-semibold text-foreground">开始监控 GitHub 仓库</div>
+            <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+              可扫描本地代码目录、手动输入仓库，或导入旧版配置。首次接入默认只建基线且关闭自动唤醒。
+            </p>
+            <div className="flex flex-col gap-1.5">
+              <Button size="sm" onClick={onScanWorkspace}>
+                扫描当前工作区或本地文件夹
+              </Button>
+              <Button variant="outline" size="sm" onClick={onAddManualRepo}>
+                手动添加仓库 (owner/repo)
+              </Button>
+              {hasLegacyWakeAgents && (
+                <Button variant="outline" size="sm" onClick={onOpenLegacyImport}>
+                  从 ~/.wake-agent 导入 ({legacyWakeAgentIds.join(', ')})
+                </Button>
+              )}
+              <Button variant="ghost" size="sm" onClick={onRestoreDemo}>
+                查看示例数据 (Demo)
+              </Button>
+            </div>
+          </div>
+        ) : (
+          scopedProjects.map((proj) => {
+            const projSessions = filteredSessions.filter((s) => s.project_id === proj.id);
+            if (
+              (searchQuery.trim() || filterChip !== 'all' || typeFilter !== 'all') &&
+              projSessions.length === 0
+            ) {
+              return null;
+            }
+            renderedProjectCount += 1;
+            const isOpen = !collapsedProjects[proj.id];
+            const allProj = allSourceSessions.filter((s) => s.project_id === proj.id);
+            const projUnread = allProj.reduce((acc, s) => acc + (s.unread_count || 0), 0);
+            const projPending = allProj.filter((s) => s.pending_wakeup && s.state === 'open').length;
+            const hbStatus = proj.heartbeatHealth?.status;
+
+            return (
+              <Collapsible
+                key={proj.id}
+                open={isOpen}
+                onOpenChange={() => toggleProjectCollapsed(proj.id)}
+                className="mb-1.5"
+              >
+                <div className="group/proj sticky top-0 z-10 flex h-8 items-center justify-between gap-1.5 rounded-md bg-sidebar/95 px-2 backdrop-blur-xs">
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      title={`${proj.repo} | 代号: ${proj.agentId}`}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                    >
+                      <ChevronRight
+                        className={cn(
+                          'h-3 w-3 shrink-0 text-muted-foreground transition-transform',
+                          isOpen && 'rotate-90'
+                        )}
+                      />
+                      <span className="truncate text-[11.5px] font-semibold text-muted-foreground group-hover/proj:text-foreground">
+                        {proj.alias || proj.repo}
+                      </span>
+                      {proj.isCurrentWorkspace && (
+                        <Badge variant="info" className="h-4 px-1 text-[10px]">
+                          当前
+                        </Badge>
+                      )}
+                      {hbStatus && hbStatus !== 'gray' && (
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 shrink-0 rounded-full',
+                            hbStatus === 'green' ? 'bg-emerald-500' : 'bg-amber-500'
+                          )}
+                          title={`心跳灯: ${proj.heartbeatHealth?.label || ''}`}
+                        />
+                      )}
+                    </button>
+                  </CollapsibleTrigger>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <div className="hidden items-center gap-0.5 group-hover/proj:inline-flex">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-5 w-5 p-0 text-muted-foreground"
+                        title="立即同步"
+                        onClick={() => onSyncProject(proj)}
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-5 w-5 p-0 text-muted-foreground"
+                        title="项目配置"
+                        onClick={() => onConfigureProject(proj)}
+                      >
+                        <Settings2 className="h-3 w-3" />
+                      </Button>
+                    </div>
+                    <span
+                      className={cn(
+                        'text-[11px] font-semibold tabular-nums',
+                        projUnread > 0 ? 'text-blue-600 dark:text-blue-400' : 'text-muted-foreground'
+                      )}
+                    >
+                      {projUnread > 0 ? projUnread : projPending || projSessions.length}
+                    </span>
+                  </div>
+                </div>
+
+                <CollapsibleContent className="space-y-0.5 pt-0.5">
+                  {projSessions.length === 0 ? (
+                    <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+                      暂无缓存条目，点击同步拉取仓库动态
+                    </div>
+                  ) : (
+                    projSessions.map((s) => {
+                      const active = activeSessionKey === s.session_key;
+                      const parsed = parseMessageIdentity({
+                        authorLogin: s.last_actor || '',
+                        body: s.last_preview || '',
+                        projectAgentId: proj.agentId,
+                      });
+                      const speakerText =
+                        parsed.displayName && parsed.displayName !== 'unknown'
+                          ? parsed.recipient
+                            ? `${parsed.displayName} → ${parsed.recipient}`
+                            : parsed.displayName
+                          : '';
+                      const previewText =
+                        parsed.summary || stripHtmlAndMarkdownToPlain(s.last_preview || '', 72);
+                      const showActionBadge =
+                        Boolean(s.pending_wakeup && s.state === 'open') &&
+                        Boolean(s.pending_action && s.pending_action !== '新评论');
+
+                      return (
+                        <div
+                          key={s.session_key}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => onSelectSession(s.session_key)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectSession(s.session_key);
+                            }
+                          }}
+                          className={cn(
+                            'group/row relative flex cursor-pointer items-start gap-2 rounded-lg px-2.5 py-2 transition-colors',
+                            active
+                              ? 'bg-background shadow-xs ring-1 ring-border'
+                              : 'hover:bg-accent/70',
+                            s.muted && 'opacity-50'
+                          )}
+                        >
+                          <div className="flex w-4 shrink-0 flex-col items-center gap-1 pt-0.5">
+                            <SessionKindIcon session={s} />
+                            {s.unread_count > 0 && (
+                              <span className="h-1.5 w-1.5 rounded-full bg-blue-600 dark:bg-blue-400" />
+                            )}
+                          </div>
+
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-baseline justify-between gap-1.5">
+                              <span
+                                className={cn(
+                                  'min-w-0 flex-1 truncate text-[12.5px] text-foreground',
+                                  s.unread_count > 0 ? 'font-semibold' : 'font-medium'
+                                )}
+                              >
+                                {s.title}
+                              </span>
+                              <span className="shrink-0 text-[10.5px] tabular-nums text-muted-foreground">
+                                {formatShortRelativeTime(s.last_event_at)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-1.5">
+                              <div className="flex min-w-0 flex-1 items-center gap-1 text-[11px]">
+                                {s.pinned && (
+                                  <Pin className="h-2.5 w-2.5 shrink-0 text-foreground" />
+                                )}
+                                <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
+                                  #{s.number}
+                                </span>
+                                {speakerText && (
+                                  <span className="shrink-0 font-semibold text-foreground/75">
+                                    {speakerText}
+                                  </span>
+                                )}
+                                <span className="truncate text-muted-foreground">{previewText}</span>
+                              </div>
+
+                              <div className="flex shrink-0 items-center gap-1">
+                                {showActionBadge && (
+                                  <Badge
+                                    variant={
+                                      s.pending_action === 'CI 失败'
+                                        ? 'destructive'
+                                        : s.pending_action === '评审'
+                                          ? 'info'
+                                          : 'warning'
+                                    }
+                                    className="h-4 rounded px-1 text-[10px]"
+                                  >
+                                    {s.pending_action}
+                                  </Badge>
+                                )}
+                                {s.bound_conversation_id && (
+                                  <Link2
+                                    className="h-3 w-3 text-emerald-600 dark:text-emerald-400"
+                                    aria-label={`已关联会话 ${s.bound_conversation_id}`}
+                                  />
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Floating Hover Actions */}
+                          <div className="absolute right-1.5 top-1 hidden items-center gap-0.5 rounded-md border bg-background px-1 py-0.5 shadow-xs group-hover/row:inline-flex">
+                            <button
+                              type="button"
+                              title={s.pinned ? '取消置顶' : '置顶'}
+                              className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onTogglePin(s);
+                              }}
+                            >
+                              <Pin className={cn('h-3 w-3', s.pinned && 'text-foreground')} />
+                            </button>
+                            <button
+                              type="button"
+                              title={s.unread_count > 0 ? '标为已读' : '标为未读'}
+                              className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleRead(s);
+                              }}
+                            >
+                              {s.unread_count > 0 ? (
+                                <MailOpen className="h-3 w-3" />
+                              ) : (
+                                <Mail className="h-3 w-3" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              title={s.muted ? '解除静音' : '静音自动唤醒'}
+                              className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleMute(s);
+                              }}
+                            >
+                              <BellOff className={cn('h-3 w-3', s.muted && 'text-amber-600')} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </CollapsibleContent>
+              </Collapsible>
+            );
+          })
+        )}
+
+        {projects.length > 0 && renderedProjectCount === 0 && (
+          <div className="px-4 py-8 text-center text-xs text-muted-foreground">
+            没有匹配的 Issue 或 PR
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

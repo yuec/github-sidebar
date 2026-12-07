@@ -1,0 +1,244 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  clearDismissedAutoRepo,
+  loadConfig,
+  normalizeRepoSlug,
+  upsertProjectConfig,
+} from './config.mjs';
+
+export function isSafeScanDir(dirPath) {
+  const raw = String(dirPath || '').trim();
+  if (!raw) return false;
+  let resolved;
+  try {
+    resolved = fs.realpathSync(path.resolve(raw));
+  } catch {
+    return false;
+  }
+  let homeResolved = os.homedir();
+  try {
+    homeResolved = fs.realpathSync(homeResolved);
+  } catch {
+    // ignore
+  }
+  if (path.parse(resolved).root === resolved) return false;
+  if (resolved === homeResolved) return false;
+  try {
+    return fs.statSync(resolved).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function runReadOnlyGit(dir, args) {
+  return execFileSync('git', ['-C', dir, ...args], {
+    encoding: 'utf8',
+    timeout: 2000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+}
+
+export function inspectGitRepo(dirPath) {
+  if (!isSafeScanDir(dirPath)) return null;
+  let rootDir = '';
+  try {
+    rootDir = runReadOnlyGit(dirPath, ['rev-parse', '--show-toplevel']);
+  } catch {
+    return null;
+  }
+  if (!rootDir || !isSafeScanDir(rootDir)) return null;
+
+  let remoteUrl = '';
+  try {
+    remoteUrl = runReadOnlyGit(rootDir, ['remote', 'get-url', 'origin']);
+  } catch {
+    try {
+      const remotes = runReadOnlyGit(rootDir, ['remote'])
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (remotes.length > 0) {
+        remoteUrl = runReadOnlyGit(rootDir, ['remote', 'get-url', remotes[0]]);
+      }
+    } catch {
+      remoteUrl = '';
+    }
+  }
+
+  const repo = normalizeRepoSlug(remoteUrl);
+  if (!repo) return null;
+
+  return {
+    repo,
+    rootDir,
+    alias: path.basename(rootDir) || repo.split('/')[1] || repo,
+    remoteUrl,
+  };
+}
+
+export function detectGitReposInPaths(paths = []) {
+  const detected = [];
+  const seenRepos = new Set();
+
+  function addCandidate(info) {
+    if (!info || !info.repo) return;
+    const key = info.repo.toLowerCase();
+    if (seenRepos.has(key)) return;
+    seenRepos.add(key);
+    detected.push(info);
+  }
+
+  for (const rawPath of paths || []) {
+    if (!isSafeScanDir(rawPath)) continue;
+    const direct = inspectGitRepo(rawPath);
+    if (direct) {
+      addCandidate(direct);
+      continue;
+    }
+
+    // Check 1 level of immediate non-hidden child directories (capped at 25 entries)
+    let entries = [];
+    try {
+      entries = fs.readdirSync(rawPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    let inspectedChildren = 0;
+    for (const ent of entries) {
+      if (inspectedChildren >= 25) break;
+      if (!ent.isDirectory()) continue;
+      if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
+      inspectedChildren += 1;
+      const childPath = path.join(rawPath, ent.name);
+      const childInfo = inspectGitRepo(childPath);
+      if (childInfo) addCandidate(childInfo);
+    }
+  }
+
+  return detected;
+}
+
+export function ensureWorkspaceProjectsRegistered(
+  db,
+  workspacePaths = [],
+  { conversationId = '', force = false } = {}
+) {
+  const cleanPaths = Array.from(
+    new Set((workspacePaths || []).map((p) => String(p || '').trim()).filter(Boolean))
+  );
+  let cfg = loadConfig();
+  const detectedRepos = detectGitReposInPaths(cleanPaths);
+  const registeredProjects = [];
+  const matchedProjectIds = [];
+
+  if (cfg.autoRegisterWorkspace !== false || force) {
+    const dismissedSet = new Set(
+      (cfg.dismissedAutoRepos || []).map((r) => String(r).toLowerCase())
+    );
+    const cachedAuth = db?.getKv('gh_auth_cache', null);
+    const fallbackAgentId = cfg.defaultAgentId || cachedAuth?.userLogin || 'yuec-ai';
+
+    for (const det of detectedRepos) {
+      const repoLower = det.repo.toLowerCase();
+      if (!force && dismissedSet.has(repoLower)) {
+        continue;
+      }
+      if (force && dismissedSet.has(repoLower)) {
+        cfg = clearDismissedAutoRepo(det.repo);
+      }
+
+      const existing = (cfg.projects || []).find(
+        (p) => p.repo.toLowerCase() === repoLower
+      );
+      if (existing) {
+        matchedProjectIds.push(existing.id);
+        if ((!existing.cwd && det.rootDir) || (!existing.sourceConversationId && conversationId)) {
+          const updated = upsertProjectConfig({
+            repo: existing.repo,
+            cwd: det.rootDir,
+            autoDetected: true,
+            sourceConversationId: conversationId,
+          });
+          cfg = updated.config;
+        }
+        continue;
+      }
+
+      const res = upsertProjectConfig({
+        repo: det.repo,
+        alias: det.alias,
+        cwd: det.rootDir,
+        agentId: fallbackAgentId,
+        enabled: true,
+        wakeupEnabled: true,
+        heartbeatEnabled: false,
+        baselineOnlyOnFirstSync: true,
+        routeMode: 'active-pane',
+        watchMentions: true,
+        watchPinnedComments: false,
+        autoDetected: true,
+        sourceConversationId: conversationId,
+      });
+      cfg = res.config;
+      registeredProjects.push(res.project);
+      matchedProjectIds.push(res.project.id);
+    }
+
+    if (registeredProjects.length > 0 && db) {
+      db.deleteDemoData();
+      db.bumpSyncSeq();
+    }
+  } else {
+    for (const det of detectedRepos) {
+      const existing = (cfg.projects || []).find(
+        (p) => p.repo.toLowerCase() === det.repo.toLowerCase()
+      );
+      if (existing) matchedProjectIds.push(existing.id);
+    }
+  }
+
+  const context = {
+    conversationId: String(conversationId || ''),
+    workspacePaths: cleanPaths,
+    detectedRepos: detectedRepos.map((d) => ({
+      repo: d.repo,
+      rootDir: d.rootDir,
+      alias: d.alias,
+    })),
+    projectIds: Array.from(new Set(matchedProjectIds)),
+    updatedAt: Date.now(),
+  };
+
+  if (db) {
+    const prev = db.getKv('active_workspace_context', null);
+    if (context.detectedRepos.length > 0) {
+      db.setKv('last_detected_workspace_context', context);
+    }
+    const shouldUpdateActive = cleanPaths.length > 0 || Boolean(context.conversationId);
+    if (shouldUpdateActive) {
+      db.setKv('active_workspace_context', context);
+    }
+    if (context.conversationId) {
+      db.setKv(`workspace_context:${context.conversationId}`, context);
+    }
+    if (shouldUpdateActive) {
+      const prevSig = prev
+        ? JSON.stringify({ c: prev.conversationId, p: prev.projectIds })
+        : '';
+      const nextSig = JSON.stringify({ c: context.conversationId, p: context.projectIds });
+      if (prevSig !== nextSig && registeredProjects.length === 0) {
+        db.bumpSyncSeq();
+      }
+    }
+  }
+
+  return {
+    detectedRepos,
+    registeredProjects,
+    projectIds: context.projectIds,
+    context,
+  };
+}

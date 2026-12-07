@@ -1,0 +1,12 @@
+{
+  "name": "github-wakeup",
+  "displayName": "GitHub Wakeup",
+  "version": "1.6.4",
+  "description": "Local GitHub Action wakeup poller and conversational Issue/PR sidebar for Antigravity with active-pane routing and zero-secret gh CLI auth.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the GitHub Wakeup sidebar and inspect pending Issues and PRs",
+    "Check GitHub Wakeup Sidecar status, recent wakeup logs, and gh auth health",
+    "Generate the standard agent-wake.yml GitHub Action workflow template"
+  ]
+}

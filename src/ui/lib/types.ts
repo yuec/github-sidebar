@@ -1,0 +1,262 @@
+export type RouteMode = 'active-pane' | 'per-project' | 'notify-only';
+
+export interface LabelMapping {
+  label?: string;
+  pattern?: string;
+  action: string;
+  agentId: string;
+}
+
+export interface HeartbeatHealth {
+  status: 'green' | 'yellow' | 'gray' | string;
+  label: string;
+  beatAt: string | null;
+  beatCommentId: number | null;
+}
+
+export interface ProjectConfig {
+  id: string;
+  repo: string;
+  alias: string;
+  cwd: string;
+  agentId: string;
+  enabled: boolean;
+  wakeupEnabled?: boolean;
+  autoDetected?: boolean;
+  sourceConversationId?: string;
+  pollIntervalSec: number;
+  routeMode: RouteMode | string;
+  projectConversationId: string;
+  model: string;
+  cooldownSec: number;
+  baselineOnlyOnFirstSync: boolean;
+  customLabelMappings: LabelMapping[];
+  prInboxNumber: number | null;
+  watchWorkflows: boolean;
+  watchMentions: boolean;
+  watchPinnedComments: boolean;
+  heartbeatEnabled: boolean;
+  heartbeatIssue: number | null;
+  heartbeatEveryMin: number;
+  inheritedBeatCommentId?: number | null;
+  isDemo?: boolean;
+  isCurrentWorkspace?: boolean;
+  syncState?: {
+    syncedAt?: number;
+    openCount?: number;
+    lastError?: string;
+  } | null;
+  heartbeatHealth?: HeartbeatHealth;
+}
+
+export interface GitHubLabel {
+  name: string;
+  color?: string;
+}
+
+export interface SessionItem {
+  session_key: string;
+  project_id: string;
+  repo: string;
+  number: number;
+  kind: 'issue' | 'pr' | string;
+  title: string;
+  body?: string;
+  state: 'open' | 'closed' | string;
+  is_draft?: boolean;
+  is_merged?: boolean;
+  author_login: string;
+  html_url: string;
+  labels: GitHubLabel[];
+  last_actor?: string;
+  last_preview?: string;
+  last_event_at: number;
+  updated_at_iso?: string;
+  unread_count: number;
+  pending_wakeup: boolean;
+  pending_action?: string;
+  pinned?: boolean;
+  muted?: boolean;
+  participated?: boolean;
+  route_mode_override?: string;
+  source?: 'demo' | 'github' | string;
+  bound_conversation_id?: string;
+  bound_route_mode?: string;
+}
+
+export interface WakeMarker {
+  id: string;
+  delivery: string;
+}
+
+export interface TimelineEvent {
+  id?: number;
+  session_key?: string;
+  event_uid: string;
+  event_type: 'comment' | 'review' | 'system_wake' | 'system_dispatch' | 'system_ci' | string;
+  author_login: string;
+  is_bot?: boolean;
+  is_self?: boolean;
+  review_state?: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | string;
+  body: string;
+  html_url?: string;
+  wake_markers?: WakeMarker[];
+  metadata?: Record<string, unknown>;
+  created_at_ms: number;
+  created_at_iso?: string;
+  source?: string;
+}
+
+export interface WakeupLogEntry {
+  id: number;
+  event_key: string;
+  project_id: string;
+  session_key: string;
+  repo: string;
+  number: number;
+  kind: string;
+  matched_rule: string;
+  route_mode: string;
+  target_conversation_id: string;
+  status: 'sent' | 'notified' | 'failed' | 'seeded' | 'pending_pane' | 'claiming_pane' | 'deferred' | 'merged' | 'skipped' | string;
+  detail: string;
+  prompt_preview?: string;
+  retry_count?: number;
+  next_retry_at?: number;
+  created_at: number;
+}
+
+export interface SidecarHealth {
+  pid?: number;
+  running: boolean;
+  stale?: boolean;
+  status: string;
+  mode: string;
+  wakeupEnabled?: boolean;
+  lastPollAt: number;
+  lastError: string;
+  updatedAt: number;
+}
+
+export interface GhAuthInfo {
+  ok: boolean;
+  transient?: boolean;
+  method?: string;
+  userLogin?: string;
+  summary: string;
+  checkedAt?: number;
+}
+
+export interface AgentApiInfo {
+  bin: string;
+  found: boolean;
+  source?: string;
+}
+
+export interface WorkspaceContext {
+  conversationId: string;
+  workspacePaths: string[];
+  detectedRepos: Array<{ repo: string; rootDir: string; alias: string }>;
+  projectIds: string[];
+  updatedAt: number;
+}
+
+export interface GlobalConfig {
+  demoMode: boolean;
+  demoCleared: boolean;
+  wakeupEnabled: boolean;
+  autoRegisterWorkspace: boolean;
+  defaultAgentId: string;
+  dismissedAutoRepos: string[];
+  defaultPollIntervalSec: number;
+  defaultModel: string;
+  collapseBotNoise: boolean;
+  notifyDesktop: boolean;
+  projects: ProjectConfig[];
+}
+
+export interface PendingPaneWakeup {
+  event_key: string;
+  session_key: string;
+  repo: string;
+  number: number;
+  kind: string;
+  matched_rule: string;
+  prompt_preview?: string;
+}
+
+export interface UiPayload {
+  changed?: boolean;
+  pluginVersion?: string;
+  serverVersion?: string;
+  config?: GlobalConfig;
+  activeWorkspace?: WorkspaceContext | null;
+  lastDetectedWorkspace?: WorkspaceContext | null;
+  hasLegacyWakeAgents?: boolean;
+  legacyWakeAgentIds?: string[];
+  projects?: ProjectConfig[];
+  sessions?: SessionItem[];
+  activeView?: { projectId: string | null; sessionKey: string | null };
+  activeSession?: SessionItem | null;
+  timeline?: TimelineEvent[];
+  sidecar?: SidecarHealth;
+  ghAuth?: GhAuthInfo | null;
+  agentApi?: AgentApiInfo;
+  wakeupLogs?: WakeupLogEntry[];
+  pendingPaneWakeups?: PendingPaneWakeup[];
+  seq?: number;
+  triggerResult?: {
+    triggered?: boolean;
+    simulated?: boolean;
+    routeMode?: string;
+    reason?: string;
+    detail?: string;
+    conversationId?: string;
+  };
+  scanSummary?: {
+    detectedRepos?: Array<{ repo: string; rootDir: string; alias: string }>;
+    registeredCount?: number;
+    projectIds?: string[];
+    scanSource?: string;
+    scannedPaths?: string[];
+    reason?: string;
+  };
+  demoActionResult?: {
+    routeMode?: string;
+  };
+  retryResult?: {
+    triggered?: boolean;
+    reason?: string;
+  };
+}
+
+export interface DiagnosticsPayload {
+  ghAuth?: GhAuthInfo;
+  agentApi?: AgentApiInfo;
+  sidecar?: SidecarHealth;
+  dataDir?: string;
+  configPath?: string;
+  workflowYaml?: string;
+}
+
+export interface ImportPreviewPayload {
+  found: boolean;
+  id?: string;
+  message?: string;
+  legacyConfig?: { cwd?: string; heartbeat?: number | null };
+  legacyState?: { handledCount?: number; beatComment?: number | null };
+  suggestedProject?: ProjectConfig;
+  safetyNote?: string;
+}
+
+export interface QuoteState {
+  author: string;
+  rawBody: string;
+  snippet: string;
+}
+
+export interface HostCaps {
+  message?: unknown;
+  updateModelContext?: unknown;
+  openLinks?: unknown;
+}

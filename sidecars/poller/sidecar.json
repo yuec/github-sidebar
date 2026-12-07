@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["../../src/sidecar/poller-sidecar.mjs"],
+  "restart_policy": "always",
+  "display_name": "GitHub Wakeup Poller",
+  "description": "Polls configured GitHub repositories via gh CLI with ETag caching, maintains SQLite session timelines, dispatches agentapi wakeups, and updates optional heartbeat comments."
+}

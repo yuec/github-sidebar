@@ -1,0 +1,2260 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createJsonRpcClient(child) {
+  let buffer = '';
+  let nextId = 1;
+  const pending = new Map();
+  const nonJsonStdout = [];
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    while (true) {
+      const idx = buffer.indexOf('\n');
+      if (idx === -1) break;
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        nonJsonStdout.push(line);
+        continue;
+      }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve, reject } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) {
+          reject(new Error(`JSON-RPC error ${msg.error.code}: ${msg.error.message}`));
+        } else {
+          resolve(msg.result);
+        }
+      }
+    }
+  });
+
+  function request(method, params = {}) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timeout waiting for ${method}`));
+      }, 10000);
+      pending.set(id, {
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+
+  function notify(method, params = {}) {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+  }
+
+  return { request, notify, nonJsonStdout };
+}
+
+test('Built UI bundle dist/app.html is self-contained, under 10 MiB, repo has zero U+00B7, and src/ui has zero innerHTML or dangerouslySetInnerHTML', () => {
+  const htmlPath = path.join(PLUGIN_ROOT, 'dist', 'app.html');
+  assert.ok(fs.existsSync(htmlPath), 'dist/app.html must exist');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.ok(html.includes('<style>') && html.includes('<script>'));
+  assert.ok(!html.includes('<script src='));
+  assert.ok(!html.includes('<link rel="stylesheet"'));
+  assert.ok(Buffer.byteLength(html, 'utf8') < 10 * 1024 * 1024);
+
+  const middotHits = [];
+  function scan(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) scan(full);
+      else if (entry.isFile()) {
+        const text = fs.readFileSync(full, 'utf8');
+        if (text.includes('\u00b7')) middotHits.push(path.relative(PLUGIN_ROOT, full));
+      }
+    }
+  }
+  scan(PLUGIN_ROOT);
+  assert.deepEqual(middotHits, [], `Repo files must NOT contain U+00B7: ${middotHits.join(', ')}`);
+
+  const uiDir = path.join(PLUGIN_ROOT, 'src', 'ui');
+  const unsafeHtmlHits = [];
+  const forbiddenInner = 'inner' + 'HTML';
+  const forbiddenDangerous = 'dangerouslySet' + 'InnerHTML';
+  function scanUiFiles(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) scanUiFiles(full);
+      else if (entry.isFile() && /\.(mjs|js|ts|tsx)$/.test(entry.name)) {
+        const text = fs.readFileSync(full, 'utf8');
+        if (text.includes(forbiddenInner) || text.includes(forbiddenDangerous)) {
+          unsafeHtmlHits.push(path.relative(PLUGIN_ROOT, full));
+        }
+      }
+    }
+  }
+  scanUiFiles(uiDir);
+  assert.deepEqual(unsafeHtmlHits, [], `src/ui must NOT use innerHTML or dangerouslySetInnerHTML: ${unsafeHtmlHits.join(', ')}`);
+
+  const forbiddenToken = 'new-' + 'conversation';
+  const newConvHits = [];
+  for (const subDir of ['src', 'scripts']) {
+    function scanCode(dir) {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) scanCode(full);
+        else if (entry.isFile() && /\.(mjs|js|ts|tsx|html|css|json)$/.test(entry.name)) {
+          const text = fs.readFileSync(full, 'utf8');
+          if (text.includes(forbiddenToken)) newConvHits.push(path.relative(PLUGIN_ROOT, full));
+        }
+      }
+    }
+    scanCode(path.join(PLUGIN_ROOT, subDir));
+  }
+  assert.deepEqual(newConvHits, [], `src/ and scripts/ must NEVER reference ${forbiddenToken}: ${newConvHits.join(', ')}`);
+});
+
+test('Protocol: parseLabel, wake markers, heartbeat without brackets, and workflow YAML template', async () => {
+  const {
+    parseLabel,
+    extractWakeMarkers,
+    heartbeatBody,
+    getWorkflowYamlTemplate,
+    parseAgentApiConversationId,
+  } = await import('../src/shared/protocol.mjs');
+
+  assert.deepEqual(parseLabel('叫醒:yuec-ai'), {
+    action: '派活',
+    id: 'yuec-ai',
+    label: '叫醒:yuec-ai',
+    kind: 'builtin',
+  });
+  assert.deepEqual(parseLabel('评审：rev-bot'), {
+    action: '评审',
+    id: 'rev-bot',
+    label: '评审：rev-bot',
+    kind: 'builtin',
+  });
+  assert.equal(parseLabel('bug'), null);
+  assert.deepEqual(
+    parseLabel('ci-failed', [{ label: 'ci-failed', action: 'CI 失败', agentId: 'dev-1' }]),
+    { action: 'CI 失败', id: 'dev-1', label: 'ci-failed', kind: 'custom' }
+  );
+
+  const markers = extractWakeMarkers('hello\n<!-- wake:yuec-ai:deliv-99 -->\nworld <!-- wake:rev:22 -->');
+  assert.equal(markers.length, 2);
+  assert.equal(markers[0].id, 'yuec-ai');
+  assert.equal(markers[0].delivery, 'deliv-99');
+
+  const hb = heartbeatBody('yuec-ai', { at: '2026-12-07T03:00:00Z', open: 3, host: 'mac-mini' });
+  assert.ok(hb.includes('<!-- wake-agent:yuec-ai -->'));
+  assert.equal(hb.includes('【'), false, 'Heartbeat body must NOT contain 【');
+  assert.equal(hb.includes('】'), false, 'Heartbeat body must NOT contain 】');
+
+  const yaml = getWorkflowYamlTemplate({ agentId: 'bot-a', defaultReviewer: 'rev-a', prInboxNumber: 77 });
+  assert.ok(yaml.includes('pull_request_target:'));
+  assert.ok(yaml.includes('<!-- wake:${targetId}:${delivery} -->'));
+  assert.ok(yaml.includes('issue_number: 77'));
+
+  assert.equal(
+    parseAgentApiConversationId(JSON.stringify({ conversationId: '11111111-2222-3333-4444-555555555555' })),
+    '11111111-2222-3333-4444-555555555555'
+  );
+  assert.equal(
+    parseAgentApiConversationId('Created conversation aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'),
+    'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+  );
+});
+
+test('Label state machine: baseline防风暴, single-fire while active, clear on removal, re-wake on re-tag', async () => {
+  const tmpData = makeTempDir('gw-label-state-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const db = openDatabase();
+
+  try {
+    db.upsertSessions([
+      {
+        session_key: 'acme/app#10',
+        project_id: 'acme-app',
+        repo: 'acme/app',
+        number: 10,
+        kind: 'issue',
+        title: 'Task 10',
+        state: 'open',
+        last_event_at: Date.now(),
+      },
+    ]);
+
+    const match10 = {
+      stateKey: 'acme/app#10:派活',
+      sessionKey: 'acme/app#10',
+      number: 10,
+      kind: 'issue',
+      title: 'Task 10',
+      html_url: 'https://github.com/acme/app/issues/10',
+      action: '派活',
+      labelName: '叫醒:dev',
+      lastPreview: 'Task 10',
+    };
+
+    // 1. First sync with baselineOnly=true seeds without auto-triggering
+    const r1 = db.reconcileProjectLabelStates('acme-app', [match10], { baselineOnly: true });
+    assert.equal(r1.isBaseline, true);
+    assert.equal(r1.baselineSeeded.length, 1);
+    assert.equal(r1.newlyTriggered.length, 0);
+
+    // 2. Second sync with same label still present -> does NOT re-trigger
+    const r2 = db.reconcileProjectLabelStates('acme-app', [match10], { baselineOnly: true });
+    assert.equal(r2.newlyTriggered.length, 0);
+
+    // 3. Label removed -> cleared
+    const r3 = db.reconcileProjectLabelStates('acme-app', [], { baselineOnly: true });
+    assert.deepEqual(r3.clearedKeys, ['acme/app#10:派活']);
+
+    // 4. Label re-applied -> triggers new generation!
+    const r4 = db.reconcileProjectLabelStates('acme-app', [match10], { baselineOnly: true });
+    assert.equal(r4.newlyTriggered.length, 1);
+    assert.equal(r4.newlyTriggered[0].generation, 2);
+    assert.equal(r4.newlyTriggered[0].eventKey, 'label:acme/app#10:派活#2');
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+  }
+});
+
+test('ETag conditional caching handles gh api -i 200 and 304 exit code 1 cleanly', async () => {
+  const tmpData = makeTempDir('gw-etag-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { ghApiRequest } = await import('../src/shared/github-client.mjs');
+  const db = openDatabase();
+
+  let callCount = 0;
+  const mockGhRunner = async (_bin, args) => {
+    callCount += 1;
+    if (callCount === 1) {
+      return {
+        stdout: [
+          'HTTP/2.0 200 OK\r',
+          'ETag: W/"abc-123"\r',
+          'Content-Type: application/json\r',
+          '\r',
+          JSON.stringify([{ number: 7, title: 'ETag test' }]),
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    assert.ok(args.includes('If-None-Match: W/"abc-123"'), 'Second request must send If-None-Match');
+    const err = new Error('gh exited with 1');
+    err.code = 1;
+    err.stdout = 'HTTP/2.0 304 Not Modified\r\nETag: "abc-123"\r\n\r\n';
+    err.stderr = 'gh: HTTP 304';
+    throw err;
+  };
+
+  try {
+    const res1 = await ghApiRequest(db, 'repos/acme/app/issues?state=open', { runnerFn: mockGhRunner });
+    assert.equal(res1.notModified, false);
+    assert.equal(res1.etag, 'W/"abc-123"');
+    assert.equal(res1.data[0].number, 7);
+
+    const res2 = await ghApiRequest(db, 'repos/acme/app/issues?state=open', { runnerFn: mockGhRunner });
+    assert.equal(res2.notModified, true);
+    assert.equal(res2.fromCache, true);
+    assert.equal(res2.data[0].number, 7);
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+  }
+});
+
+test('Route modes normalize legacy per-issue to active-pane, support per-project & notify-only, enforce atomic claim, and never spawn new conversations', async () => {
+  const tmpData = makeTempDir('gw-dispatch-');
+  const mockBin = path.join(tmpData, 'mock-agentapi.mjs');
+  const callsLog = path.join(tmpData, 'agentapi-calls.jsonl');
+  const pwnMarker = path.join(tmpData, 'pwned');
+
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(argv) + '\\n');
+console.log('ok');
+`,
+    { mode: 0o755 }
+  );
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  process.env.GITHUB_WAKEUP_AGENTAPI_BIN = mockBin;
+  process.env.GITHUB_WAKEUP_DISABLE_OSASCRIPT = '1';
+
+  const { normalizeProject } = await import('../src/shared/config.mjs');
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { dispatchWakeupEvent } = await import('../src/shared/dispatcher.mjs');
+  const db = openDatabase();
+
+  try {
+    const defaultProj = normalizeProject({ repo: 'acme/app' });
+    assert.equal(defaultProj.routeMode, 'active-pane');
+    assert.equal(defaultProj.watchMentions, true);
+    assert.equal(defaultProj.watchPinnedComments, false);
+
+    const migratedProj = normalizeProject({ repo: 'acme/legacy', routeMode: 'per-issue' });
+    assert.equal(migratedProj.routeMode, 'active-pane');
+
+    const proj = {
+      id: 'acme-app',
+      repo: 'acme/app',
+      alias: '核心服务',
+      agentId: 'dev-bot',
+      routeMode: 'active-pane',
+      projectConversationId: 'conv-fixed-project-999',
+      model: 'pro',
+      cooldownSec: 0,
+    };
+
+    const sess = {
+      session_key: 'acme/app#42',
+      project_id: 'acme-app',
+      repo: 'acme/app',
+      number: 42,
+      kind: 'issue',
+      title: `Fix $(touch ${pwnMarker}) bug`,
+      html_url: 'https://github.com/acme/app/issues/42',
+      last_preview: 'Need fix',
+      muted: false,
+      route_mode_override: '',
+    };
+    db.upsertSessions([sess]);
+
+    // 1. Default active-pane -> queues pending_pane & atomic claim
+    const d1 = await dispatchWakeupEvent(db, { notifyDesktop: false }, {
+      project: proj,
+      session: sess,
+      action: '派活',
+      matchedRule: 'label:叫醒:dev-bot',
+      eventKey: 'evt-1',
+    });
+    assert.equal(d1.triggered, true);
+    assert.equal(d1.routeMode, 'active-pane');
+    assert.equal(d1.status, 'pending_pane');
+    assert.equal(db.claimPendingPaneWakeup('evt-1', 'pane-A'), true);
+    assert.equal(db.claimPendingPaneWakeup('evt-1', 'pane-B'), false, 'Only one pane may claim event');
+
+    // Duplicate eventKey must be atomically blocked
+    const dup = await dispatchWakeupEvent(db, { notifyDesktop: false }, {
+      project: proj,
+      session: sess,
+      action: '派活',
+      matchedRule: 'label:叫醒:dev-bot',
+      eventKey: 'evt-1',
+    });
+    assert.equal(dup.triggered, false);
+    assert.equal(dup.reason, 'already_processed');
+
+    // 2. Legacy routeModeOverride='per-issue' normalizes safely to active-pane and never calls agentapi
+    const d2 = await dispatchWakeupEvent(db, { notifyDesktop: false }, {
+      project: proj,
+      session: sess,
+      action: '派活',
+      matchedRule: 'manual',
+      eventKey: 'evt-2',
+      routeModeOverride: 'per-issue',
+    });
+    assert.equal(d2.triggered, true);
+    assert.equal(d2.routeMode, 'active-pane');
+    assert.equal(d2.status, 'pending_pane');
+
+    // 3. per-project -> sends via send-message --as-user to projectConversationId
+    const d3 = await dispatchWakeupEvent(db, { notifyDesktop: false }, {
+      project: { ...proj, routeMode: 'per-project' },
+      session: sess,
+      action: '评审',
+      matchedRule: 'manual',
+      eventKey: 'evt-3',
+    });
+    assert.equal(d3.triggered, true);
+    assert.equal(d3.routeMode, 'per-project');
+    assert.equal(d3.conversationId, 'conv-fixed-project-999');
+    assert.equal(fs.existsSync(pwnMarker), false, 'Shell metacharacters must never execute');
+
+    // 4. notify-only -> notifies without calling agentapi
+    let notifiedTitle = '';
+    const d4 = await dispatchWakeupEvent(db, { notifyDesktop: true }, {
+      project: { ...proj, routeMode: 'notify-only' },
+      session: sess,
+      action: 'CI 失败',
+      matchedRule: 'workflow',
+      eventKey: 'evt-4',
+      notifyFn: async (title) => { notifiedTitle = title; return true; },
+    });
+    assert.equal(d4.triggered, true);
+    assert.equal(d4.status, 'notified');
+    assert.ok(notifiedTitle.includes('#42'));
+
+    const calls = fs.readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].slice(0, 4), ['send-message', '--as-user', '--model=pro', 'conv-fixed-project-999']);
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    delete process.env.GITHUB_WAKEUP_AGENTAPI_BIN;
+    delete process.env.GITHUB_WAKEUP_DISABLE_OSASCRIPT;
+  }
+});
+
+test('Sync & Heartbeat: baseline seeded, delivery marker dedup, heartbeat respects disabled default and PATCHes cleanly', async () => {
+  const tmpData = makeTempDir('gw-sync-hb-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { syncAndDispatchProject } = await import('../src/shared/sync-engine.mjs');
+  const { maintainProjectHeartbeat } = await import('../src/shared/github-client.mjs');
+  const db = openDatabase();
+
+  const patchBodies = [];
+  const mockRunner = async (_bin, args, opts) => {
+    const endpoint = args[args.length - 1];
+    if (args.includes('PATCH')) {
+      const payload = JSON.parse(opts.input);
+      patchBodies.push(payload.body);
+      return {
+        stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify({ id: 7777, body: payload.body })}`,
+        stderr: '',
+      };
+    }
+    if (endpoint.includes('/issues?state=open')) {
+      return {
+        stdout: `HTTP/2.0 200 OK\r\nETag: "open-v1"\r\n\r\n${JSON.stringify([
+          {
+            number: 88,
+            title: 'Inbox PR',
+            body: 'Dispatch box',
+            state: 'open',
+            pull_request: {},
+            user: { login: 'owner' },
+            html_url: 'https://github.com/acme/demo/pull/88',
+            labels: [{ name: '叫醒:bot1' }],
+            updated_at: '2026-12-07T03:00:00Z',
+          },
+        ])}`,
+        stderr: '',
+      };
+    }
+    if (endpoint.includes('/issues/88/comments')) {
+      return {
+        stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify([
+          {
+            id: 501,
+            user: { login: 'github-actions[bot]', type: 'Bot' },
+            body: '<!-- wake:bot1:deliv-501 -->\nWake trace',
+            html_url: 'https://github.com/acme/demo/pull/88#issuecomment-501',
+            created_at: '2026-12-07T03:01:00Z',
+          },
+        ])}`,
+        stderr: '',
+      };
+    }
+    return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+  };
+
+  try {
+    const proj = {
+      id: 'acme-demo',
+      repo: 'acme/demo',
+      alias: 'DemoRepo',
+      agentId: 'bot1',
+      enabled: true,
+      routeMode: 'notify-only',
+      baselineOnlyOnFirstSync: true,
+      prInboxNumber: 88,
+      heartbeatEnabled: false,
+      heartbeatIssue: 10,
+      heartbeatEveryMin: 60,
+      inheritedBeatCommentId: 7777,
+    };
+
+    const res = await syncAndDispatchProject(db, { wakeupEnabled: true, notifyDesktop: false }, proj, {
+      selfLogin: 'yuec',
+      syncClosed: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(res.labelResult.isBaseline, true);
+    assert.equal(res.dispatched.length, 0, 'First baseline sync must NOT dispatch storm');
+
+    // Heartbeat disabled by default
+    const hbOff = await maintainProjectHeartbeat(db, proj, 1, { force: true, clientOpts: { runnerFn: mockRunner } });
+    assert.equal(hbOff.updated, false);
+    assert.equal(patchBodies.length, 0);
+
+    // When explicitly enabled, PATCHes existing comment without 【】
+    const hbOn = await maintainProjectHeartbeat(
+      db,
+      { ...proj, heartbeatEnabled: true },
+      1,
+      { force: true, clientOpts: { runnerFn: mockRunner } }
+    );
+    assert.equal(hbOn.updated, true);
+    assert.equal(patchBodies.length, 1);
+    assert.equal(patchBodies[0].includes('【'), false);
+    assert.equal(patchBodies[0].includes('】'), false);
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+  }
+});
+
+test('Read-only wake-agent import preview & apply preserves original files and disables heartbeat by default', async () => {
+  const tmpData = makeTempDir('gw-import-data-');
+  const tmpLegacy = makeTempDir('gw-legacy-home-');
+  const legacyCfg = {
+    id: 'mock-ai',
+    repo: 'acme/legacy-repo',
+    cwd: '/tmp/legacy-repo',
+    every: 5,
+    cmd: null,
+    heartbeat: 442,
+    heartbeatEvery: 60,
+  };
+  const legacyState = {
+    handled: { '12:派活': '2026-12-07T02:00:00Z' },
+    beatComment: 99887766,
+    beatAt: '2026-12-07T02:00:00Z',
+  };
+  fs.writeFileSync(path.join(tmpLegacy, 'mock-ai.json'), JSON.stringify(legacyCfg));
+  fs.writeFileSync(path.join(tmpLegacy, 'mock-ai.state.json'), JSON.stringify(legacyState));
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  process.env.WAKE_AGENT_HOME = tmpLegacy;
+
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { previewWakeAgentImport, applyWakeAgentImport } = await import('../src/shared/config.mjs');
+  const db = openDatabase();
+
+  try {
+    const preview = previewWakeAgentImport('mock-ai');
+    assert.equal(preview.found, true);
+    assert.equal(preview.legacyState.beatComment, 99887766);
+    assert.equal(preview.suggestedProject.heartbeatEnabled, false);
+
+    const applied = applyWakeAgentImport(db, 'mock-ai');
+    assert.equal(applied.imported, true);
+    assert.equal(applied.project.repo, 'acme/legacy-repo');
+    assert.equal(applied.project.heartbeatEnabled, false);
+    const hbState = db.getKv(`heartbeat_state:${applied.project.id}`, null);
+    assert.equal(hbState.beatCommentId, 99887766);
+
+    // Original files untouched
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(tmpLegacy, 'mock-ai.json'), 'utf8')).id,
+      'mock-ai'
+    );
+  } finally {
+    db.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpLegacy, { recursive: true, force: true });
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    delete process.env.WAKE_AGENT_HOME;
+  }
+});
+
+test('MCP stdio server exposes all 13 tools, UI resource, dryRun guards, config/search, and clean stdout', async () => {
+  const tmpData = makeTempDir('gw-mcp-');
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(child);
+
+  try {
+    const initRes = await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: 'gw-test', version: '1.0.0' },
+    });
+    assert.ok(initRes.capabilities?.tools);
+    assert.ok(initRes.capabilities?.resources);
+    rpc.notify('notifications/initialized', {});
+
+    const toolsList = await rpc.request('tools/list', {});
+    const expectedModelTools = [
+      'open_github_wakeup',
+      'gh_wakeup_list_projects',
+      'gh_wakeup_upsert_project',
+      'gh_wakeup_remove_project',
+      'gh_wakeup_list_sessions',
+      'gh_wakeup_read_session',
+      'gh_wakeup_mark_session',
+      'gh_wakeup_reply',
+      'gh_wakeup_sync_now',
+      'gh_wakeup_trigger_issue',
+      'gh_wakeup_status',
+      'gh_wakeup_workflow_template',
+      'gh_wakeup_update_config',
+    ];
+    for (const name of expectedModelTools) {
+      assert.ok(toolsList.tools.some((t) => t.name === name), `Tool ${name} must exist`);
+    }
+
+    const openTool = toolsList.tools.find((t) => t.name === 'open_github_wakeup');
+    assert.equal(openTool._meta?.ui?.resourceUri, 'ui://github-wakeup/app.html');
+    assert.deepEqual(
+      openTool._meta?.['com.google.antigravity/ui']?.entrypoints.map((e) => e.type),
+      ['aux_pane', 'global']
+    );
+
+    const uiRes = await rpc.request('resources/read', { uri: 'ui://github-wakeup/app.html' });
+    assert.equal(uiRes.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.ok(uiRes.contents[0].text.includes('GitHub Wakeup'));
+
+    // Demo bootstrap
+    const openRes = await rpc.request('tools/call', { name: 'open_github_wakeup', arguments: {} });
+    assert.equal(openRes.structuredContent.projects.length, 2);
+    assert.equal(openRes.structuredContent.sessions.length, 5);
+
+    // List, read, and mark sessions + status check
+    const listRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_list_sessions',
+      arguments: { filter: 'pending' },
+    });
+    assert.ok(listRes.structuredContent.sessions.length >= 2);
+
+    const readRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_read_session',
+      arguments: { repo: 'acme-cloud/billing-engine', number: 128 },
+    });
+    assert.equal(readRes.structuredContent.session.number, 128);
+    assert.ok(readRes.structuredContent.timeline.length >= 2);
+
+    const markRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_mark_session',
+      arguments: {
+        sessionKey: 'acme-cloud/billing-engine#134',
+        markRead: true,
+        pinned: true,
+        bindConversationId: 'manual-bound-conv-99',
+      },
+    });
+    assert.equal(markRes.structuredContent.session.unread_count, 0);
+    assert.equal(markRes.structuredContent.session.pinned, true);
+    assert.equal(markRes.structuredContent.session.bound_conversation_id, 'manual-bound-conv-99');
+
+    const statusRes = await rpc.request('tools/call', { name: 'gh_wakeup_status', arguments: {} });
+    assert.ok(statusRes.structuredContent.agentApi.bin);
+    assert.equal(statusRes.structuredContent.wakeupEnabled, false);
+
+    // Global config update & app_search_sessions timeline search
+    const cfgUpRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_update_config',
+      arguments: { wakeupEnabled: true, autoRegisterWorkspace: false, defaultAgentId: 'custom-ai' },
+    });
+    assert.equal(cfgUpRes.structuredContent.config.wakeupEnabled, true);
+    assert.equal(cfgUpRes.structuredContent.config.autoRegisterWorkspace, false);
+    assert.equal(cfgUpRes.structuredContent.config.defaultAgentId, 'custom-ai');
+
+    const cfgResetRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_update_config',
+      arguments: { wakeupEnabled: false, autoRegisterWorkspace: true, defaultAgentId: '' },
+    });
+    assert.equal(cfgResetRes.structuredContent.config.wakeupEnabled, false);
+
+    const searchRes = await rpc.request('tools/call', {
+      name: 'app_search_sessions',
+      arguments: { query: 'IEEE754' },
+    });
+    assert.ok(
+      searchRes.structuredContent.sessions.some((s) => s.session_key === 'acme-cloud/billing-engine#134'),
+      'app_search_sessions must match text inside timeline_events.body'
+    );
+
+    // DryRun reply & trigger
+    const replyDry = await rpc.request('tools/call', {
+      name: 'gh_wakeup_reply',
+      arguments: { sessionKey: 'acme-cloud/billing-engine#128', body: 'Dry run test', dryRun: true },
+    });
+    assert.equal(replyDry.structuredContent.dryRun, true);
+    assert.equal(replyDry.structuredContent.posted, false);
+
+    const trigDry = await rpc.request('tools/call', {
+      name: 'gh_wakeup_trigger_issue',
+      arguments: { sessionKey: 'acme-cloud/billing-engine#128', dryRun: true },
+    });
+    assert.equal(trigDry.structuredContent.dryRun, true);
+    assert.ok(trigDry.structuredContent.prompt.includes('ref: repo=acme-cloud/billing-engine number=128'));
+
+    // Workflow template
+    const tplRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_workflow_template',
+      arguments: { agentId: 'test-ai' },
+    });
+    assert.ok(tplRes.structuredContent.yaml.includes('name: Agent Wake'));
+
+    // Project upsert & remove
+    const upRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_upsert_project',
+      arguments: { repo: 'acme/new-service', alias: 'NewSvc', agentId: 'dev-ai' },
+    });
+    assert.equal(upRes.structuredContent.project.repo, 'acme/new-service');
+    assert.equal(upRes.structuredContent.project.heartbeatEnabled, false);
+
+    const rmRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_remove_project',
+      arguments: { projectId: upRes.structuredContent.project.id },
+    });
+    assert.equal(rmRes.structuredContent.removed.repo, 'acme/new-service');
+
+    assert.deepEqual(rpc.nonJsonStdout, [], 'MCP server must not pollute stdout');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Sidecar boots in Demo mode, writes SQLite heartbeat, and shuts down cleanly on SIGTERM', async () => {
+  const tmpData = makeTempDir('gw-sidecar-');
+  const sidecarPath = path.join(PLUGIN_ROOT, 'src', 'sidecar', 'poller-sidecar.mjs');
+  const child = spawn(process.execPath, [sidecarPath], {
+    env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+
+  try {
+    let hb = null;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      if (fs.existsSync(path.join(tmpData, 'github-wakeup.db'))) {
+        const db = openDatabase();
+        hb = db.getKv('sidecar_heartbeat', null);
+        db.close();
+        if (hb && hb.pid === child.pid) break;
+      }
+    }
+    assert.ok(hb, 'sidecar_heartbeat must be persisted');
+    assert.equal(hb.pid, child.pid);
+    assert.equal(hb.mode, 'demo');
+    assert.equal(hb.wakeupEnabled, false);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+
+test('SQLite WAL concurrent connections, delivery marker deduplication, and workflow failure/recovery', async () => {
+  const tmpData = makeTempDir('gw-wal-wf-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { syncAndDispatchProject } = await import('../src/shared/sync-engine.mjs');
+
+  const db1 = openDatabase();
+  const db2 = openDatabase();
+
+  let pass = 0;
+  const mockRunner = async (_bin, args) => {
+    const endpoint = args[args.length - 1];
+    if (endpoint.includes('/issues?state=open')) {
+      return {
+        stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify([
+          {
+            number: 90,
+            title: 'CI PR',
+            body: 'Check workflow',
+            state: 'open',
+            pull_request: {},
+            user: { login: 'dev' },
+            html_url: 'https://github.com/acme/wal/pull/90',
+            labels: [],
+            updated_at: `2026-12-07T04:0${pass}:00Z`,
+          },
+        ])}`,
+        stderr: '',
+      };
+    }
+    if (endpoint.includes('/issues/90/comments')) {
+      const comments = pass >= 2 ? [
+        {
+          id: 901,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+          body: '<!-- wake:bot1:deliv-unique-901 -->\nTriggered once',
+          created_at: '2026-12-07T04:02:00Z',
+        },
+        {
+          id: 902,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+          body: '<!-- wake:bot1:deliv-unique-901 -->\nDuplicate delivery marker',
+          created_at: '2026-12-07T04:02:05Z',
+        },
+      ] : [];
+      return { stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(comments)}`, stderr: '' };
+    }
+    if (endpoint.includes('/actions/runs')) {
+      const conclusion = pass === 1 ? 'success' : pass === 2 ? 'failure' : 'success';
+      return {
+        stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify({
+          workflow_runs: [
+            {
+              id: 1000 + pass,
+              workflow_id: 55,
+              name: 'CI',
+              head_branch: 'feat/x',
+              status: 'completed',
+              conclusion,
+              pull_requests: [{ number: 90 }],
+              html_url: `https://github.com/acme/wal/actions/runs/${1000 + pass}`,
+              updated_at: `2026-12-07T04:0${pass}:00Z`,
+            },
+          ],
+        })}`,
+        stderr: '',
+      };
+    }
+    return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+  };
+
+  try {
+    // Verify WAL concurrent reads/writes
+    db1.upsertSessions([{ session_key: 'acme/wal#1', project_id: 'wal', repo: 'acme/wal', number: 1, kind: 'issue', title: 'WAL', state: 'open', last_event_at: 1000 }]);
+    assert.equal(db2.getSession('acme/wal#1').title, 'WAL');
+
+    const proj = {
+      id: 'acme-wal',
+      repo: 'acme/wal',
+      alias: 'WAL',
+      agentId: 'bot1',
+      enabled: true,
+      routeMode: 'notify-only',
+      cooldownSec: 0,
+      baselineOnlyOnFirstSync: true,
+      watchWorkflows: true,
+      heartbeatEnabled: false,
+    };
+
+    // Pass 1: baseline seeded (no wakeup dispatched)
+    pass = 1;
+    const r1 = await syncAndDispatchProject(db1, { wakeupEnabled: true, notifyDesktop: false }, proj, {
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r1.dispatched.length, 0);
+
+    // Pass 2: duplicate delivery marker triggers only once + workflow failure triggers once
+    pass = 2;
+    const r2 = await syncAndDispatchProject(db1, { wakeupEnabled: true, notifyDesktop: false }, proj, {
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    const triggered2 = r2.dispatched.filter((d) => d.triggered);
+    assert.equal(triggered2.length, 2, 'Should trigger 1 for unique delivery marker and 1 for CI failure');
+
+    // Pass 3: workflow recovery triggers once
+    pass = 3;
+    const r3 = await syncAndDispatchProject(db1, { wakeupEnabled: true, notifyDesktop: false }, proj, {
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r3.workflowTriggers.length, 1);
+    assert.equal(r3.workflowTriggers[0].action, 'CI 恢复');
+  } finally {
+    db1.close();
+    db2.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Two-level wakeupEnabled switch: default false pauses dispatch while keeping pending_wakeup, per-project false overrides global true, env override works', async () => {
+  const tmpData = makeTempDir('gw-wakeup-switch-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { loadConfig } = await import('../src/shared/config.mjs');
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { syncAndDispatchProject } = await import('../src/shared/sync-engine.mjs');
+  const db = openDatabase();
+
+  const mockRunner = async (_bin, args) => {
+    const endpoint = args[args.length - 1];
+    if (endpoint.includes('/issues?state=open')) {
+      return {
+        stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify([
+          {
+            number: 55,
+            title: 'Paused switch check',
+            body: 'Should mark pending without dispatching',
+            state: 'open',
+            user: { login: 'dev' },
+            html_url: 'https://github.com/acme/switch/issues/55',
+            labels: [{ name: '叫醒:bot-x' }],
+            updated_at: '2026-12-07T06:00:00Z',
+          },
+        ])}`,
+        stderr: '',
+      };
+    }
+    return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+  };
+
+  try {
+    const defaultCfg = loadConfig();
+    assert.equal(defaultCfg.wakeupEnabled, false);
+    assert.equal(defaultCfg.autoRegisterWorkspace, true);
+
+    process.env.GITHUB_WAKEUP_ENABLED = 'true';
+    assert.equal(loadConfig().wakeupEnabled, true);
+    delete process.env.GITHUB_WAKEUP_ENABLED;
+
+    const proj = {
+      id: 'acme-switch',
+      repo: 'acme/switch',
+      alias: 'SwitchRepo',
+      agentId: 'bot-x',
+      enabled: true,
+      wakeupEnabled: true,
+      routeMode: 'notify-only',
+      cooldownSec: 0,
+      baselineOnlyOnFirstSync: false,
+      heartbeatEnabled: false,
+    };
+
+    // 1. Global wakeupEnabled=false -> skip auto dispatch, keep pending_wakeup=true
+    const resPaused = await syncAndDispatchProject(db, { wakeupEnabled: false, notifyDesktop: false }, proj, {
+      syncClosed: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(resPaused.autoWakeActive, false);
+    assert.equal(resPaused.dispatched.length, 0);
+    assert.ok(resPaused.skippedPaused >= 1);
+    assert.equal(db.getSession('acme/switch#55').pending_wakeup, true);
+
+    // 2. Global wakeupEnabled=true, project wakeupEnabled=false -> still skipped
+    const resProjPaused = await syncAndDispatchProject(
+      db,
+      { wakeupEnabled: true, notifyDesktop: false },
+      { ...proj, wakeupEnabled: false },
+      {
+        syncClosed: false,
+        force: true,
+        clientOpts: { runnerFn: mockRunner },
+      }
+    );
+    assert.equal(resProjPaused.autoWakeActive, false);
+    assert.equal(resProjPaused.dispatched.length, 0);
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_ENABLED;
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Workspace auto-detection (read-only): direct & nested git repos, SSH/HTTPS remotes, ignores non-GitHub & unsafe dirs, respects dismissedAutoRepos', async () => {
+  const tmpData = makeTempDir('gw-ws-data-');
+  const tmpWs = makeTempDir('gw-ws-roots-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+
+  function initTempGitRepo(dir, remoteUrl) {
+    fs.mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', remoteUrl], { cwd: dir, stdio: 'ignore' });
+  }
+
+  const directRepo = path.join(tmpWs, 'direct-ssh-repo');
+  const parentDir = path.join(tmpWs, 'parent-group');
+  const nestedHttpsRepo = path.join(parentDir, 'nested-https-repo');
+  const nonGhRepo = path.join(parentDir, 'internal-gitlab');
+  initTempGitRepo(directRepo, 'git@github.com:org-a/repo-one.git');
+  initTempGitRepo(nestedHttpsRepo, 'https://github.com/org-b/repo-two.git');
+  initTempGitRepo(nonGhRepo, 'https://gitlab.example.com/team/internal.git');
+
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { loadConfig, removeProjectConfig, upsertProjectConfig } = await import('../src/shared/config.mjs');
+  const { detectGitReposInPaths, ensureWorkspaceProjectsRegistered, inspectGitRepo, isSafeScanDir } = await import(
+    '../src/shared/workspace.mjs'
+  );
+  const db = openDatabase();
+
+  try {
+    assert.equal(isSafeScanDir('/'), false);
+    assert.equal(isSafeScanDir(os.homedir()), false);
+    assert.equal(isSafeScanDir(directRepo), true);
+    assert.equal(inspectGitRepo(nonGhRepo), null);
+
+    const detected = detectGitReposInPaths([directRepo, parentDir]);
+    assert.deepEqual(
+      detected.map((d) => d.repo).sort(),
+      ['org-a/repo-one', 'org-b/repo-two']
+    );
+
+    const reg1 = ensureWorkspaceProjectsRegistered(db, [directRepo, parentDir], { conversationId: 'conv-ws-1' });
+    assert.equal(reg1.registeredProjects.length, 2);
+    for (const proj of reg1.registeredProjects) {
+      assert.equal(proj.autoDetected, true);
+      assert.equal(proj.routeMode, 'active-pane');
+      assert.equal(proj.watchMentions, true);
+      assert.equal(proj.watchPinnedComments, false);
+      assert.equal(proj.heartbeatEnabled, false);
+      assert.equal(proj.baselineOnlyOnFirstSync, true);
+      assert.equal(proj.wakeupEnabled, true);
+      assert.equal(proj.sourceConversationId, 'conv-ws-1');
+    }
+
+    // Dismissing an auto-detected repo prevents automatic re-registration unless forced or manually added
+    const oneProj = loadConfig().projects.find((p) => p.repo === 'org-a/repo-one');
+    removeProjectConfig(oneProj.id, { rememberDismiss: true });
+    assert.ok(loadConfig().dismissedAutoRepos.includes('org-a/repo-one'));
+
+    const reg2 = ensureWorkspaceProjectsRegistered(db, [directRepo], { conversationId: 'conv-ws-2' });
+    assert.equal(reg2.registeredProjects.length, 0);
+    assert.equal(loadConfig().projects.some((p) => p.repo === 'org-a/repo-one'), false);
+
+    // force: true overrides dismissal and re-registers
+    const regForced = ensureWorkspaceProjectsRegistered(db, [directRepo], {
+      conversationId: 'conv-ws-2',
+      force: true,
+    });
+    assert.equal(regForced.registeredProjects.length, 1);
+    assert.equal(loadConfig().dismissedAutoRepos.includes('org-a/repo-one'), false);
+
+    // Manual upsert also clears dismissedAutoRepos
+    removeProjectConfig(regForced.registeredProjects[0].id, { rememberDismiss: true });
+    assert.ok(loadConfig().dismissedAutoRepos.includes('org-a/repo-one'));
+    const manual = upsertProjectConfig({ repo: 'org-a/repo-one', alias: 'ManualOne' });
+    assert.equal(manual.project.autoDetected, false);
+    assert.equal(loadConfig().dismissedAutoRepos.includes('org-a/repo-one'), false);
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('Hook scripts/workspace-hook.mjs registers temp git repo read-only and writes active_workspace_context', async () => {
+  const tmpData = makeTempDir('gw-hook-data-');
+  const tmpRepo = makeTempDir('gw-hook-repo-');
+  execFileSync('git', ['init'], { cwd: tmpRepo, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/hook-org/hook-app.git'], {
+    cwd: tmpRepo,
+    stdio: 'ignore',
+  });
+  const gitStatusBefore = execFileSync('git', ['status', '--porcelain'], { cwd: tmpRepo, encoding: 'utf8' });
+
+  const hookPath = path.join(PLUGIN_ROOT, 'scripts', 'workspace-hook.mjs');
+  const hookRes = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [hookPath], {
+      env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => {
+      stdout += d;
+    });
+    child.stderr.on('data', (d) => {
+      stderr += d;
+    });
+    child.on('error', reject);
+    child.on('exit', (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(
+      JSON.stringify({
+        conversationId: 'conv-hook-1',
+        workspacePaths: [tmpRepo],
+        cwd: tmpRepo,
+      })
+    );
+  });
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { loadConfig } = await import('../src/shared/config.mjs');
+  const db = openDatabase();
+
+  try {
+    assert.equal(hookRes.code, 0, `Hook failed with stderr: ${hookRes.stderr}`);
+    assert.equal(hookRes.stdout.trim(), '{}');
+
+    const ctx = db.getKv('active_workspace_context', null);
+    assert.ok(ctx);
+    assert.equal(ctx.conversationId, 'conv-hook-1');
+    assert.equal(ctx.detectedRepos[0].repo, 'hook-org/hook-app');
+
+    const cfg = loadConfig();
+    const regProj = cfg.projects.find((p) => p.repo === 'hook-org/hook-app');
+    assert.ok(regProj);
+    assert.equal(regProj.autoDetected, true);
+    assert.equal(regProj.heartbeatEnabled, false);
+    assert.equal(regProj.sourceConversationId, 'conv-hook-1');
+
+    const gitStatusAfter = execFileSync('git', ['status', '--porcelain'], { cwd: tmpRepo, encoding: 'utf8' });
+    assert.equal(gitStatusAfter, gitStatusBefore, 'Hook must remain strictly read-only on target repo');
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('Demo safety: dispatchWakeupEvent on source=demo simulates routes without calling agentapi', async () => {
+  const tmpData = makeTempDir('gw-demo-safe-');
+  const mockBin = path.join(tmpData, 'mock-agentapi.mjs');
+  const callsLog = path.join(tmpData, 'agentapi-calls.jsonl');
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+console.log('{}');
+`,
+    { mode: 0o755 }
+  );
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  process.env.GITHUB_WAKEUP_AGENTAPI_BIN = mockBin;
+  process.env.GITHUB_WAKEUP_DISABLE_OSASCRIPT = '1';
+
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { dispatchWakeupEvent } = await import('../src/shared/dispatcher.mjs');
+  const db = openDatabase();
+
+  try {
+    const demoSess = {
+      session_key: 'acme-cloud/billing-engine#128',
+      project_id: 'demo-billing-engine',
+      repo: 'acme-cloud/billing-engine',
+      number: 128,
+      kind: 'issue',
+      title: 'Demo issue safety',
+      html_url: 'https://github.com/acme-cloud/billing-engine/issues/128',
+      last_preview: 'Demo',
+      source: 'demo',
+    };
+    db.upsertSessions([demoSess]);
+
+    for (const [idx, routeMode] of ['active-pane', 'per-project', 'notify-only', 'per-issue'].entries()) {
+      const res = await dispatchWakeupEvent(db, { notifyDesktop: false }, {
+        project: {
+          id: 'demo-billing-engine',
+          repo: 'acme-cloud/billing-engine',
+          alias: 'DemoBilling',
+          agentId: 'dev-bot',
+          routeMode,
+          projectConversationId: 'demo-project-conv',
+          cooldownSec: 0,
+        },
+        session: demoSess,
+        action: '派活',
+        matchedRule: 'manual',
+        eventKey: `demo-safe-${idx}`,
+      });
+      assert.equal(res.triggered, true);
+      assert.equal(res.simulated, true);
+      assert.notEqual(res.status, 'pending_pane');
+    }
+    assert.equal(fs.existsSync(callsLog), false, 'Demo sessions must never invoke agentapi');
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    delete process.env.GITHUB_WAKEUP_AGENTAPI_BIN;
+    delete process.env.GITHUB_WAKEUP_DISABLE_OSASCRIPT;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('UI helpers: parseMessageIdentity detects multi-agent sender/recipient/intent & strips HTML noise without leaking raw tags', async () => {
+  const { parseMessageIdentity, stripHtmlAndMarkdownToPlain } = await import(
+    '../src/ui/message-parser.mjs'
+  );
+  const { preprocessGithubHtml, splitDetailsBlocks } = await import('../src/ui/markdown.mjs');
+
+  const id1 = parseMessageIdentity({
+    authorLogin: 'teammate',
+    body: '【总控】【致 sk-ai】请评审：轻量工作流合成一条。\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_',
+    projectAgentId: 'yuec-ai',
+  });
+  assert.equal(id1.displayName, '总控');
+  assert.equal(id1.recipient, 'sk-ai');
+  assert.equal(id1.viaAccount, 'teammate');
+  assert.equal(id1.isMine, false);
+  assert.equal(id1.cleanBody, '请评审：轻量工作流合成一条。');
+  assert.deepEqual(id1.attribution, { label: 'Claude Code', url: 'https://claude.ai/code' });
+
+  const id2 = parseMessageIdentity({
+    authorLogin: 'yuec',
+    isSelf: true,
+    projectAgentId: 'yuec-ai',
+    body: '【yuec-ai → 评审-线程】【进度】已修复',
+  });
+  assert.equal(id2.displayName, 'yuec-ai');
+  assert.equal(id2.recipient, '评审-线程');
+  assert.equal(id2.intent, '进度');
+  assert.equal(id2.intentTone, 'info');
+  assert.equal(id2.isMine, true);
+  assert.equal(id2.cleanBody, '已修复');
+
+  const id3 = parseMessageIdentity({
+    authorLogin: 'teammate',
+    body: '【认领】【sk-ai】接手 #514',
+  });
+  assert.equal(id3.displayName, 'sk-ai');
+  assert.equal(id3.intent, '认领');
+  assert.equal(id3.cleanBody, '接手 #514');
+
+  const id4 = parseMessageIdentity({
+    authorLogin: 'teammate',
+    body: '【评审-线程】【批准】PR #571',
+  });
+  assert.equal(id4.displayName, '评审-线程');
+  assert.equal(id4.intent, '批准');
+  assert.equal(id4.intentTone, 'ok');
+  assert.equal(id4.cleanBody, 'PR #571');
+
+  const id5 = parseMessageIdentity({
+    authorLogin: 'github-actions[bot]',
+    isBot: true,
+    body: '<!-- escalated:123 -->\n【bot】#515 求助 30 分钟没人回',
+  });
+  assert.equal(id5.isBotMessage, true);
+  assert.equal(id5.displayName, 'github-actions');
+  assert.equal(id5.botSeverity, 'warn');
+  assert.equal(id5.hiddenLeadingComments.length, 1);
+
+  for (const [login, expectedName] of [
+    ['semanticdiff-com[bot]', 'semanticdiff'],
+    ['chatgpt-codex-connector[bot]', 'codex'],
+    ['coderabbitai[bot]', 'coderabbit'],
+    ['github-actions[bot]', 'github-actions'],
+  ]) {
+    const bot = parseMessageIdentity({ authorLogin: login, body: 'ok' });
+    assert.equal(bot.isBotMessage, true);
+    assert.equal(bot.displayName, expectedName);
+  }
+
+  const sdRaw =
+    'Review changes with &nbsp;<a href="https://app.semanticdiff.com/gh/a/b/pull/1/changes"><picture><source media="(prefers-color-scheme: dark)" srcset="x"><img src="y" alt="SemanticDiff"></picture></a>';
+  const sdMd = preprocessGithubHtml(sdRaw);
+  assert.equal(sdMd.includes('<picture>'), false);
+  assert.equal(sdMd.includes('&nbsp;'), false);
+  assert.ok(sdMd.includes('[SemanticDiff](https://app.semanticdiff.com/gh/a/b/pull/1/changes)'));
+  const sdPlain = stripHtmlAndMarkdownToPlain(sdRaw, 100);
+  assert.equal(sdPlain, 'Review changes with SemanticDiff');
+
+  const codexRaw =
+    '<details>\n<summary><strong>Codex Review Summary</strong>: ❌ Failed</summary>\n| Status | Commit |\n|---|---|\n| ❌ Failed <relative-time datetime="2026-12-07T05:54:15.117699Z">2026-12-07</relative-time><br/>Body | 0032c68 |\n</details>';
+  const detSegs = splitDetailsBlocks(codexRaw);
+  assert.equal(detSegs.length, 1);
+  assert.equal(detSegs[0].type, 'details');
+  assert.ok(detSegs[0].summary.includes('Codex Review Summary'));
+  const detClean = preprocessGithubHtml(detSegs[0].body);
+  assert.equal(detClean.includes('<relative-time'), false);
+  assert.equal(detClean.includes('<br'), false);
+
+  const codeSample = '```html\n<div>raw</div>\n<details><summary>x</summary>y</details>\n```';
+  assert.equal(preprocessGithubHtml(codeSample), codeSample);
+  const codeSegs = splitDetailsBlocks(codeSample);
+  assert.equal(codeSegs.length, 1);
+  assert.equal(codeSegs[0].type, 'markdown');
+});
+
+test('Full-repo @mention wakeup: covers Chinese text, quote/code exclusion, multi-account gh auth, body/comment/inline/review, closed/uncached issues, edits, self-loop guard, and baseline anti-storm', async () => {
+  const tmpData = makeTempDir('gw-mentions-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { hasAtMention, matchMentionHandle } = await import('../src/shared/protocol.mjs');
+  const { checkGhAuth } = await import('../src/shared/github-client.mjs');
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { syncAndDispatchProject } = await import('../src/shared/sync-engine.mjs');
+
+  assert.equal(hasAtMention('请@yuec看一下', 'yuec'), true);
+  assert.equal(hasAtMention('**@yuec** (@yuec)', 'yuec'), true);
+  assert.equal(hasAtMention('@YUEC 帮忙看下', 'yuec'), true);
+  assert.equal(hasAtMention('@yuec/sk 请确认', 'yuec'), true);
+  assert.equal(hasAtMention('@yuec-ai 请处理', 'yuec'), false);
+  assert.equal(hasAtMention('@yuec2 请处理', 'yuec'), false);
+  assert.equal(hasAtMention('foo@yuec bar', 'yuec'), false);
+  assert.equal(hasAtMention('user@yuec.com', 'yuec'), false);
+  assert.equal(hasAtMention('用 `@yuec` 测试一下', 'yuec'), false);
+  assert.equal(hasAtMention('```\n@yuec\n```', 'yuec'), false);
+  assert.equal(hasAtMention('<!-- @yuec -->\n正文', 'yuec'), false);
+  assert.equal(hasAtMention('> @yuec：\n> 引用原文', 'yuec'), false);
+  assert.equal(hasAtMention('> @yuec：\n> 引用原文\n\n@yuec 收到请看下', 'yuec'), true);
+  assert.equal(matchMentionHandle('请@yuec-ai 和 @yuec 看下', ['yuec', 'yuec-ai']), 'yuec');
+
+  const multiAuth = await checkGhAuth({
+    runnerFn: async () => ({
+      stdout: [
+        'github.com',
+        '  ✓ Logged in to github.com account alt-bot (keyring)',
+        '  - Active account: false',
+        '  ✓ Logged in to github.com account yuec (keyring)',
+        '  - Active account: true',
+      ].join('\n'),
+      stderr: '',
+    }),
+  });
+  assert.equal(multiAuth.ok, true);
+  assert.equal(multiAuth.userLogin, 'yuec');
+
+  const db = openDatabase();
+  let pass = 1;
+
+  const mockRunner = async (_bin, args) => {
+    const endpoint = args[args.length - 1];
+    if (endpoint.includes('/issues?state=open')) {
+      const items = [
+        {
+          number: 100,
+          title: 'Baseline Historical Issue',
+          body: '历史主楼已写 @yuec',
+          state: 'open',
+          user: { login: 'owner' },
+          html_url: 'https://github.com/acme/mentions/issues/100',
+          labels: [],
+          created_at: '2026-12-07T02:00:00Z',
+          updated_at: '2026-12-07T03:00:00Z',
+        },
+        {
+          number: 101,
+          title: 'Editable Comment Issue',
+          body: '等待更新',
+          state: 'open',
+          user: { login: 'owner' },
+          html_url: 'https://github.com/acme/mentions/issues/101',
+          labels: [],
+          created_at: '2026-12-07T02:30:00Z',
+          updated_at: pass === 1 ? '2026-12-07T03:00:00Z' : '2026-12-07T03:05:00Z',
+        },
+      ];
+      if (pass >= 2) {
+        items.push(
+          {
+            number: 201,
+            title: 'New Body Mention',
+            body: '请 @yuec 看一下这个新需求',
+            state: 'open',
+            user: { login: 'teammate' },
+            html_url: 'https://github.com/acme/mentions/issues/201',
+            labels: [],
+            created_at: '2026-12-07T03:02:00Z',
+            updated_at: '2026-12-07T03:05:00Z',
+          },
+          {
+            number: 202,
+            title: 'New Feature PR',
+            body: 'PR 主楼无提及',
+            state: 'open',
+            pull_request: {},
+            user: { login: 'teammate' },
+            html_url: 'https://github.com/acme/mentions/pull/202',
+            labels: [],
+            created_at: '2026-12-07T03:02:00Z',
+            updated_at: '2026-12-07T03:05:00Z',
+          }
+        );
+      }
+      return { stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(items)}`, stderr: '' };
+    }
+
+    if (endpoint.includes('/issues/305') && !endpoint.includes('/comments')) {
+      return {
+        stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify({
+          number: 305,
+          title: 'Closed Historical Issue',
+          body: 'Old issue body',
+          state: 'closed',
+          user: { login: 'owner' },
+          html_url: 'https://github.com/acme/mentions/issues/305',
+          labels: [],
+          created_at: '2026-12-01T01:00:00Z',
+          updated_at: '2026-12-07T03:03:00Z',
+        })}`,
+        stderr: '',
+      };
+    }
+
+    if (endpoint.startsWith('repos/acme/mentions/issues/comments')) {
+      if (pass === 1) {
+        return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+      }
+      const list = [
+        {
+          id: 2001,
+          issue_url: 'https://api.github.com/repos/acme/mentions/issues/305',
+          html_url: 'https://github.com/acme/mentions/issues/305#issuecomment-2001',
+          user: { login: 'alice' },
+          body: '在已关闭老问题里请@yuec看一眼',
+          created_at: '2026-12-07T03:03:00Z',
+          updated_at: '2026-12-07T03:03:00Z',
+        },
+        {
+          id: 2002,
+          issue_url: 'https://api.github.com/repos/acme/mentions/issues/202',
+          html_url: 'https://github.com/acme/mentions/pull/202#issuecomment-2002',
+          user: { login: 'yuec' },
+          body: '@yuec 同账号自言自语不应触发',
+          created_at: '2026-12-07T03:03:10Z',
+          updated_at: '2026-12-07T03:03:10Z',
+        },
+        {
+          id: 2003,
+          issue_url: 'https://api.github.com/repos/acme/mentions/issues/202',
+          html_url: 'https://github.com/acme/mentions/pull/202#issuecomment-2003',
+          user: { login: 'bob' },
+          body: '> @yuec：\n> 引用原文\n\n好的没问题',
+          created_at: '2026-12-07T03:03:20Z',
+          updated_at: '2026-12-07T03:03:20Z',
+        },
+        {
+          id: 2004,
+          issue_url: 'https://api.github.com/repos/acme/mentions/issues/202',
+          html_url: 'https://github.com/acme/mentions/pull/202#issuecomment-2004',
+          user: { login: 'carol' },
+          body: '<!-- wake:sk-ai:d1 -->\n给 sk-ai 的同时也请 @yuec 确认',
+          created_at: '2026-12-07T03:03:30Z',
+          updated_at: '2026-12-07T03:03:30Z',
+        },
+        {
+          id: 1001,
+          issue_url: 'https://api.github.com/repos/acme/mentions/issues/101',
+          html_url: 'https://github.com/acme/mentions/issues/101#issuecomment-1001',
+          user: { login: 'alice' },
+          body: '补充一下，请 @yuec 协助跟进',
+          created_at: '2026-12-07T02:50:00Z',
+          updated_at: '2026-12-07T03:05:00Z',
+        },
+      ];
+      return { stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(list)}`, stderr: '' };
+    }
+
+    if (endpoint.startsWith('repos/acme/mentions/pulls/comments')) {
+      if (pass === 1) {
+        return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+      }
+      const list = [
+        {
+          id: 3001,
+          pull_request_url: 'https://api.github.com/repos/acme/mentions/pulls/202',
+          html_url: 'https://github.com/acme/mentions/pull/202#discussion_r3001',
+          user: { login: 'reviewer1' },
+          path: 'src/api.ts',
+          line: 42,
+          body: '这里 @yuec 检查空指针',
+          created_at: '2026-12-07T03:04:00Z',
+          updated_at: '2026-12-07T03:04:00Z',
+        },
+      ];
+      return { stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(list)}`, stderr: '' };
+    }
+
+    if (endpoint.includes('/issues/101/comments')) {
+      const c = [
+        {
+          id: 1001,
+          user: { login: 'alice' },
+          body: pass === 1 ? '旧评论暂无提及' : '补充一下，请 @yuec 协助跟进',
+          html_url: 'https://github.com/acme/mentions/issues/101#issuecomment-1001',
+          created_at: '2026-12-07T02:50:00Z',
+          updated_at: pass === 1 ? '2026-12-07T02:50:00Z' : '2026-12-07T03:05:00Z',
+        },
+      ];
+      return { stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(c)}`, stderr: '' };
+    }
+
+    if (endpoint.includes('/pulls/202/reviews')) {
+      const r =
+        pass >= 2
+          ? [
+              {
+                id: 4001,
+                user: { login: 'reviewer2' },
+                state: 'CHANGES_REQUESTED',
+                body: '整体思路可以，请 @yuec 补一个单测',
+                html_url: 'https://github.com/acme/mentions/pull/202#pullrequestreview-4001',
+                submitted_at: '2026-12-07T03:04:30Z',
+              },
+            ]
+          : [];
+      return { stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(r)}`, stderr: '' };
+    }
+
+    if (endpoint.includes('/pulls/202/comments')) {
+      const pc =
+        pass >= 2
+          ? [
+              {
+                id: 3001,
+                user: { login: 'reviewer1' },
+                path: 'src/api.ts',
+                line: 42,
+                body: '这里 @yuec 检查空指针',
+                html_url: 'https://github.com/acme/mentions/pull/202#discussion_r3001',
+                created_at: '2026-12-07T03:04:00Z',
+                updated_at: '2026-12-07T03:04:00Z',
+              },
+            ]
+          : [];
+      return { stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(pc)}`, stderr: '' };
+    }
+
+    return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+  };
+
+  try {
+    const proj = {
+      id: 'acme-mentions',
+      repo: 'acme/mentions',
+      alias: 'MentionsRepo',
+      agentId: 'yuec-ai',
+      enabled: true,
+      routeMode: 'notify-only',
+      cooldownSec: 0,
+      baselineOnlyOnFirstSync: true,
+      watchMentions: true,
+      heartbeatEnabled: false,
+    };
+
+    // Pass 1: baseline seed -> zero triggers
+    pass = 1;
+    const r1 = await syncAndDispatchProject(db, { wakeupEnabled: true, notifyDesktop: false }, proj, {
+      selfLogin: 'yuec',
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r1.dispatched.length, 0, 'Historical @mention in body must be seeded silently');
+
+    // Pass 2: triggers body, closed/uncached issue comment, inline PR comment, PR review, edit, non-matching wake
+    pass = 2;
+    const r2 = await syncAndDispatchProject(db, { wakeupEnabled: true, notifyDesktop: false }, proj, {
+      selfLogin: 'yuec',
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    const triggered2 = r2.dispatched.filter((d) => d.triggered);
+    assert.equal(triggered2.length, 6, `Expected 6 mention triggers, got ${triggered2.length}: ${JSON.stringify(triggered2)}`);
+
+    const closedSess = db.getSession('acme/mentions#305');
+    assert.ok(closedSess, 'Closed/uncached issue #305 should be fetched and saved');
+    assert.equal(closedSess.state, 'closed');
+    const inlineLog = db.listWakeupLogs(20).find((l) => l.session_key === 'acme/mentions#202' && l.event_key.includes('pr_comment:3001'));
+    assert.ok(inlineLog?.prompt_preview.includes('src/api.ts:42'), 'Inline review comment log should include file:line');
+
+    // Pass 3: re-poll same payload -> zero duplicate wakeups
+    pass = 3;
+    const r3 = await syncAndDispatchProject(db, { wakeupEnabled: true, notifyDesktop: false }, proj, {
+      selfLogin: 'yuec',
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r3.dispatched.length, 0, 'Re-polling unchanged mentions must produce zero duplicates');
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Reliability: cooldown deferral & coalescing, refresh-before-poll mention recovery, paused-event guard, stale claiming_pane reclaim, bounded failed retry backoff, and latest-N / tail pagination', async () => {
+  const tmpData = makeTempDir('gw-rel-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { dispatchWakeupEvent, MAX_AUTO_RETRIES } = await import('../src/shared/dispatcher.mjs');
+  const { syncSessionDetail } = await import('../src/shared/github-client.mjs');
+  const { flushPendingWakeupQueue, syncAndDispatchProject } = await import('../src/shared/sync-engine.mjs');
+  const db = openDatabase();
+
+  try {
+    // Verify backward-compatible migration columns exist
+    const wlCols = db.raw.prepare('PRAGMA table_info(wakeup_log)').all().map((c) => c.name);
+    assert.ok(wlCols.includes('retry_count'));
+    assert.ok(wlCols.includes('next_retry_at'));
+
+    // 1. Cooldown deferral & coalescing
+    const projRel = {
+      id: 'acme-rel',
+      repo: 'acme/rel',
+      alias: 'Rel',
+      agentId: 'yuec-ai',
+      enabled: true,
+      wakeupEnabled: true,
+      routeMode: 'per-project',
+      projectConversationId: 'conv-rel-1',
+      cooldownSec: 60,
+      baselineOnlyOnFirstSync: true,
+      watchMentions: true,
+    };
+    const sessRel = {
+      session_key: 'acme/rel#1',
+      project_id: 'acme-rel',
+      repo: 'acme/rel',
+      number: 1,
+      kind: 'issue',
+      title: 'Rel Issue',
+      state: 'open',
+      html_url: 'https://github.com/acme/rel/issues/1',
+      source: 'github',
+    };
+    db.upsertSessions([sessRel]);
+
+    const sentPrompts = [];
+    const okExec = async (_bin, args) => {
+      sentPrompts.push(args[args.length - 1]);
+      return { stdout: 'ok', stderr: '' };
+    };
+    const cfgRel = { wakeupEnabled: true, notifyDesktop: false, projects: [projRel] };
+    const t0 = Date.now();
+
+    const cd1 = await dispatchWakeupEvent(db, cfgRel, {
+      project: projRel,
+      session: sessRel,
+      eventKey: 'evt-cd-1',
+      summary: '第一条唤醒',
+      nowMs: t0,
+      execFn: okExec,
+    });
+    assert.equal(cd1.triggered, true);
+    assert.equal(sentPrompts.length, 1);
+
+    const cd2 = await dispatchWakeupEvent(db, cfgRel, {
+      project: projRel,
+      session: sessRel,
+      eventKey: 'evt-cd-2',
+      matchedRule: 'mention:@yuec',
+      summary: '第二条冷却期补充',
+      nowMs: t0 + 1000,
+      execFn: okExec,
+    });
+    assert.equal(cd2.deferred, true);
+    assert.equal(cd2.status, 'deferred');
+
+    const cd3 = await dispatchWakeupEvent(db, cfgRel, {
+      project: projRel,
+      session: sessRel,
+      eventKey: 'evt-cd-3',
+      matchedRule: 'mention_inline:@yuec',
+      summary: '第三条并发评论',
+      nowMs: t0 + 2000,
+      execFn: okExec,
+    });
+    assert.equal(cd3.deferred, true);
+
+    const preFlush = await flushPendingWakeupQueue(db, cfgRel, { nowMs: t0 + 10_000, execFn: okExec });
+    assert.equal(preFlush.processed, 0);
+    assert.equal(sentPrompts.length, 1);
+
+    const postFlush = await flushPendingWakeupQueue(db, cfgRel, { nowMs: t0 + 65_000, execFn: okExec });
+    assert.equal(postFlush.processed, 1);
+    assert.equal(sentPrompts.length, 2);
+    assert.ok(sentPrompts[1].includes('第二条冷却期补充'));
+    assert.ok(sentPrompts[1].includes('合并另外 1 条冷却期内唤醒事件'));
+    assert.ok(sentPrompts[1].includes('第三条并发评论'));
+    assert.ok(sentPrompts[1].includes('ref: repo=acme/rel'));
+    assert.equal(db.getWakeupLogByEventKey('evt-cd-2').status, 'sent');
+    assert.equal(db.getWakeupLogByEventKey('evt-cd-3').status, 'merged');
+
+    // 2. Refresh-before-poll mention recovery + paused-event guard
+    const projRefresh = {
+      id: 'acme-refresh',
+      repo: 'acme/refresh',
+      alias: 'RefreshRepo',
+      agentId: 'yuec-ai',
+      enabled: true,
+      wakeupEnabled: true,
+      routeMode: 'notify-only',
+      cooldownSec: 0,
+      baselineOnlyOnFirstSync: true,
+      watchMentions: true,
+      heartbeatEnabled: false,
+    };
+    let refreshPass = 1;
+    const refreshRunner = async (_bin, args) => {
+      const endpoint = args[args.length - 1];
+      if (endpoint.includes('/issues?state=open')) {
+        return {
+          stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify([
+            {
+              number: 12,
+              title: 'Refresh Recovery Issue',
+              body: 'Body',
+              state: 'open',
+              user: { login: 'owner' },
+              html_url: 'https://github.com/acme/refresh/issues/12',
+              labels: [],
+              created_at: '2026-12-07T03:00:00Z',
+              updated_at: refreshPass === 1 ? '2026-12-07T03:00:00Z' : '2026-12-07T03:05:00Z',
+            },
+          ])}`,
+          stderr: '',
+        };
+      }
+      if (endpoint.startsWith('repos/acme/refresh/issues/comments')) {
+        const list = [];
+        if (refreshPass >= 2) {
+          list.push({
+            id: 9001,
+            issue_url: 'https://api.github.com/repos/acme/refresh/issues/12',
+            html_url: 'https://github.com/acme/refresh/issues/12#issuecomment-9001',
+            user: { login: 'alice' },
+            body: '手动刷新先入库 @yuec',
+            created_at: '2026-12-07T03:02:00Z',
+            updated_at: '2026-12-07T03:02:00Z',
+          });
+        }
+        if (refreshPass >= 3) {
+          list.push({
+            id: 9002,
+            issue_url: 'https://api.github.com/repos/acme/refresh/issues/12',
+            html_url: 'https://github.com/acme/refresh/issues/12#issuecomment-9002',
+            user: { login: 'bob' },
+            body: '暂停期间 @yuec 不应补发',
+            created_at: '2026-12-07T03:04:00Z',
+            updated_at: '2026-12-07T03:04:00Z',
+          });
+        }
+        return { stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(list)}`, stderr: '' };
+      }
+      if (endpoint.includes('/issues/12/comments')) {
+        const list =
+          refreshPass >= 2
+            ? [
+                {
+                  id: 9001,
+                  user: { login: 'alice' },
+                  body: '手动刷新先入库 @yuec',
+                  html_url: 'https://github.com/acme/refresh/issues/12#issuecomment-9001',
+                  created_at: '2026-12-07T03:02:00Z',
+                  updated_at: '2026-12-07T03:02:00Z',
+                },
+              ]
+            : [];
+        return { stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(list)}`, stderr: '' };
+      }
+      return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+    };
+
+    refreshPass = 1;
+    await syncAndDispatchProject(db, { wakeupEnabled: true, notifyDesktop: false }, projRefresh, {
+      selfLogin: 'yuec',
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: refreshRunner },
+    });
+
+    // Simulate raw syncSessionDetail pre-caching 9001 without dispatching triggers
+    refreshPass = 2;
+    await syncSessionDetail(db, projRefresh, 12, {
+      isPr: false,
+      selfLogin: 'yuec',
+      force: true,
+      baselineOnly: true,
+      isProjectSeeded: true,
+      projectBaselineMs: Date.parse('2026-12-07T03:00:00Z'),
+      clientOpts: { runnerFn: refreshRunner },
+    });
+    const recRes = await syncAndDispatchProject(db, { wakeupEnabled: true, notifyDesktop: false }, projRefresh, {
+      selfLogin: 'yuec',
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: refreshRunner },
+    });
+    assert.equal(recRes.dispatched.filter((d) => d.triggered).length, 1, 'Pre-cached post-baseline mention must still wake');
+
+    // Paused mention should NOT replay after wakeupEnabled flips back to true
+    refreshPass = 3;
+    const pausedRes = await syncAndDispatchProject(db, { wakeupEnabled: false, notifyDesktop: false }, projRefresh, {
+      selfLogin: 'yuec',
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: refreshRunner },
+    });
+    assert.equal(pausedRes.skippedPaused, 1);
+    const resumedRes = await syncAndDispatchProject(db, { wakeupEnabled: true, notifyDesktop: false }, projRefresh, {
+      selfLogin: 'yuec',
+      force: true,
+      syncClosed: false,
+      clientOpts: { runnerFn: refreshRunner },
+    });
+    assert.equal(resumedRes.dispatched.length, 0, 'Paused event must NOT replay when auto-wakeup is re-enabled');
+
+    // 3. Stale claiming_pane auto-reclaim
+    const staleRes = await dispatchWakeupEvent(db, cfgRel, {
+      project: projRel,
+      session: sessRel,
+      eventKey: 'evt-pane-stale',
+      routeModeOverride: 'active-pane',
+      ignoreCooldown: true,
+    });
+    assert.equal(staleRes.status, 'pending_pane');
+    assert.equal(db.claimPendingPaneWakeup('evt-pane-stale', 'pane-dead'), true);
+    db.raw
+      .prepare('UPDATE wakeup_log SET updated_at = ? WHERE event_key = ?')
+      .run(Date.now() - 90_000, 'evt-pane-stale');
+    const pendingAfterReclaim = db.listPendingPaneWakeups(10, { reclaimStaleMs: 60_000 });
+    assert.ok(pendingAfterReclaim.some((r) => r.event_key === 'evt-pane-stale'));
+    assert.equal(db.getWakeupLogByEventKey('evt-pane-stale').status, 'pending_pane');
+
+    // 4. Bounded failed retry backoff & non-retryable config errors
+    let transientCalls = 0;
+    const transientExec = async () => {
+      transientCalls += 1;
+      if (transientCalls <= 2) throw new Error('temporary network error');
+      return { stdout: 'ok', stderr: '' };
+    };
+    const f1 = await dispatchWakeupEvent(db, cfgRel, {
+      project: projRel,
+      session: sessRel,
+      eventKey: 'evt-retry-ok',
+      ignoreCooldown: true,
+      execFn: transientExec,
+    });
+    assert.equal(f1.triggered, false);
+    assert.equal(f1.retryCount, 1);
+    assert.ok(f1.nextRetryAt > Date.now());
+
+    const row1 = db.getWakeupLogByEventKey('evt-retry-ok');
+    await flushPendingWakeupQueue(db, cfgRel, { nowMs: row1.next_retry_at + 1, execFn: transientExec });
+    const row2 = db.getWakeupLogByEventKey('evt-retry-ok');
+    assert.equal(row2.status, 'failed');
+    assert.equal(row2.retry_count, 2);
+
+    await flushPendingWakeupQueue(db, cfgRel, { nowMs: row2.next_retry_at + 1, execFn: transientExec });
+    const row3 = db.getWakeupLogByEventKey('evt-retry-ok');
+    assert.equal(row3.status, 'sent');
+    assert.equal(row3.next_retry_at, 0);
+
+    const permFailExec = async () => {
+      throw new Error('permanent 500');
+    };
+    await dispatchWakeupEvent(db, cfgRel, {
+      project: projRel,
+      session: sessRel,
+      eventKey: 'evt-retry-perm',
+      ignoreCooldown: true,
+      execFn: permFailExec,
+    });
+    for (let i = 0; i < MAX_AUTO_RETRIES; i += 1) {
+      const r = db.getWakeupLogByEventKey('evt-retry-perm');
+      assert.ok(r.next_retry_at > 0);
+      await flushPendingWakeupQueue(db, cfgRel, { nowMs: r.next_retry_at + 1, execFn: permFailExec });
+    }
+    const exhausted = db.getWakeupLogByEventKey('evt-retry-perm');
+    assert.equal(exhausted.status, 'failed');
+    assert.equal(exhausted.retry_count, MAX_AUTO_RETRIES);
+    assert.equal(exhausted.next_retry_at, 0);
+
+    const noConvRes = await dispatchWakeupEvent(db, cfgRel, {
+      project: { ...projRel, projectConversationId: '' },
+      session: sessRel,
+      eventKey: 'evt-no-conv',
+      ignoreCooldown: true,
+    });
+    assert.equal(noConvRes.reason, 'missing_project_conversation_id');
+    assert.equal(db.getWakeupLogByEventKey('evt-no-conv').next_retry_at, 0);
+
+    // 5. Latest-200 listTimelineEvents & Link rel="last" tail pagination
+    db.upsertSessions([{ ...sessRel, session_key: 'acme/rel#50', number: 50 }]);
+    const manyEvents = Array.from({ length: 250 }, (_, idx) => ({
+      event_uid: `ev:${idx + 1}`,
+      event_type: 'comment',
+      author_login: 'user',
+      body: `msg ${idx + 1}`,
+      created_at_ms: 1000 + idx + 1,
+    }));
+    db.upsertTimelineEvents('acme/rel#50', manyEvents);
+    const latest200 = db.listTimelineEvents('acme/rel#50', { limit: 200 });
+    assert.equal(latest200.length, 200);
+    assert.equal(latest200[0].event_uid, 'ev:51');
+    assert.equal(latest200[199].event_uid, 'ev:250');
+
+    db.upsertSessions([{ ...sessRel, session_key: 'acme/rel#99', number: 99 }]);
+    const paginatedRunner = async (_bin, args) => {
+      const endpoint = args[args.length - 1];
+      if (endpoint === 'repos/acme/rel/issues/99/comments?per_page=100') {
+        const page1 = Array.from({ length: 100 }, (_, i) => ({
+          id: i + 1,
+          user: { login: 'dev' },
+          body: `old ${i + 1}`,
+          created_at: '2026-12-07T01:00:00Z',
+        }));
+        return {
+          stdout: `HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/acme/rel/issues/99/comments?per_page=100&page=8>; rel="last"\r\n\r\n${JSON.stringify(page1)}`,
+          stderr: '',
+        };
+      }
+      if (endpoint.includes('page=8')) {
+        return {
+          stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify([
+            {
+              id: 801,
+              user: { login: 'reviewer' },
+              body: '第801楼 @yuec 看一下尾部评论',
+              created_at: '2026-12-07T06:00:00Z',
+            },
+          ])}`,
+          stderr: '',
+        };
+      }
+      return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+    };
+    const tailRes = await syncSessionDetail(db, projRel, 99, {
+      isPr: false,
+      selfLogin: 'yuec',
+      force: true,
+      baselineOnly: false,
+      clientOpts: { runnerFn: paginatedRunner },
+    });
+    assert.ok(tailRes.triggers.some((t) => t.eventKey === 'mention:acme/rel#99:comment:801'));
+    assert.ok(db.getTimelineEvent('acme/rel#99', 'comment:801'));
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Workspace preservation, hook empty-path safety, serverVersion, wakeupEnabled RPC, and fallback app_scan_workspace', async () => {
+  const tmpData = makeTempDir('gw-ws-persist-data-');
+  const tmpRepo = makeTempDir('gw-ws-persist-repo-');
+  execFileSync('git', ['init'], { cwd: tmpRepo, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/persist-org/persist-app.git'], {
+    cwd: tmpRepo,
+    stdio: 'ignore',
+  });
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { ensureWorkspaceProjectsRegistered } = await import('../src/shared/workspace.mjs');
+  const manifestVersion = JSON.parse(
+    fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8')
+  ).version;
+
+  let db = openDatabase();
+  let child = null;
+
+  try {
+    // 1. Direct helper records last_detected_workspace_context and preserves it across no-workspace calls
+    ensureWorkspaceProjectsRegistered(db, [tmpRepo], { conversationId: 'conv-ws-1' });
+    assert.equal(
+      db.getKv('last_detected_workspace_context', null)?.detectedRepos?.[0]?.repo,
+      'persist-org/persist-app'
+    );
+
+    ensureWorkspaceProjectsRegistered(db, [], { conversationId: 'conv-noworkspace-1' });
+    assert.equal(db.getKv('active_workspace_context', null)?.conversationId, 'conv-noworkspace-1');
+    assert.equal(db.getKv('active_workspace_context', null)?.workspacePaths?.length, 0);
+    assert.equal(
+      db.getKv('last_detected_workspace_context', null)?.detectedRepos?.[0]?.repo,
+      'persist-org/persist-app'
+    );
+    db.close();
+    db = null;
+
+    // 2. Hook cache hit keeps last_detected_workspace_context and subsequent empty-path hook does not wipe it
+    const runHook = (payload) =>
+      new Promise((resolve, reject) => {
+        const hookProc = spawn(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'workspace-hook.mjs')], {
+          env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        hookProc.stdout.setEncoding('utf8');
+        hookProc.stderr.setEncoding('utf8');
+        hookProc.stdout.on('data', (d) => {
+          stdout += d;
+        });
+        hookProc.stderr.on('data', (d) => {
+          stderr += d;
+        });
+        hookProc.on('error', reject);
+        hookProc.on('exit', (code) => resolve({ code, stdout, stderr }));
+        hookProc.stdin.end(JSON.stringify(payload));
+      });
+
+    const h1 = await runHook({ conversationId: 'conv-ws-2', workspacePaths: [tmpRepo], cwd: tmpRepo });
+    assert.equal(h1.code, 0, h1.stderr);
+    const h2 = await runHook({ conversationId: 'conv-ws-2', workspacePaths: [tmpRepo], cwd: tmpRepo });
+    assert.equal(h2.code, 0, h2.stderr);
+    const h3 = await runHook({ conversationId: 'conv-noworkspace-2', workspacePaths: [], cwd: '' });
+    assert.equal(h3.code, 0, h3.stderr);
+
+    db = openDatabase();
+    assert.equal(db.getKv('active_workspace_context', null)?.conversationId, 'conv-noworkspace-2');
+    assert.equal(
+      db.getKv('last_detected_workspace_context', null)?.detectedRepos?.[0]?.repo,
+      'persist-org/persist-app'
+    );
+    db.close();
+    db = null;
+
+    // 3. MCP server exposes serverVersion, wakeupEnabled roundtrip, safe invalid_path rejection, and fallback scan
+    const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+    child = spawn(process.execPath, [serverPath], {
+      env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const rpc = createJsonRpcClient(child);
+
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: 'gw-test-18', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const boot = await rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-test-18', refreshAuth: false },
+    });
+    assert.equal(boot.structuredContent.serverVersion, manifestVersion);
+    assert.equal(typeof boot.structuredContent.config.wakeupEnabled, 'boolean');
+    assert.equal(
+      boot.structuredContent.lastDetectedWorkspace?.detectedRepos?.[0]?.repo,
+      'persist-org/persist-app'
+    );
+
+    const saveRes = await rpc.request('tools/call', {
+      name: 'app_save_global_settings',
+      arguments: { wakeupEnabled: true },
+    });
+    assert.equal(saveRes.structuredContent.config.wakeupEnabled, true);
+
+    const badScan = await rpc.request('tools/call', {
+      name: 'app_scan_workspace',
+      arguments: { workspacePath: '/', force: true },
+    });
+    assert.equal(badScan.structuredContent.scanSummary?.reason, 'invalid_path');
+    assert.equal(
+      badScan.structuredContent.lastDetectedWorkspace?.detectedRepos?.[0]?.repo,
+      'persist-org/persist-app'
+    );
+
+    const fallbackScan = await rpc.request('tools/call', {
+      name: 'app_scan_workspace',
+      arguments: { force: true },
+    });
+    assert.equal(fallbackScan.structuredContent.scanSummary?.scanSource, 'recent');
+    assert.equal(
+      fallbackScan.structuredContent.scanSummary?.detectedRepos?.[0]?.repo,
+      'persist-org/persist-app'
+    );
+    assert.equal(
+      fallbackScan.structuredContent.activeWorkspace?.detectedRepos?.[0]?.repo,
+      'persist-org/persist-app'
+    );
+    assert.deepEqual(rpc.nonJsonStdout, [], 'MCP server must not pollute stdout');
+  } finally {
+    if (db) db.close();
+    if (child) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('Transient gh auth errors retry once, avoid false keyring message, use differentiated cache TTLs, and UI retires raw YAML box', async () => {
+  const tmpData = makeTempDir('gw-auth-resilience-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { checkGhAuth, formatGhAuthError } = await import('../src/shared/github-client.mjs');
+  const { resolveGhAuthCached } = await import('../src/shared/sync-engine.mjs');
+  const db = openDatabase();
+
+  try {
+    const eofText = [
+      'github.com',
+      '  X Failed to log in to github.com account yuec (keyring)',
+      '  - Active account: true',
+      '  - The token in keyring is invalid.',
+      '  - To re-authenticate, run: gh auth refresh -h github.com',
+      '  - Error: Get "https://api.github.com/": unexpected EOF',
+    ].join('\n');
+
+    // 1. Format & persistent transient classification without false keyring phrase or Command failed duplication
+    const fmtTransient = formatGhAuthError(`Command failed: gh auth status\n${eofText}`, {
+      userLogin: 'yuec',
+    });
+    assert.equal(fmtTransient.transient, true);
+    assert.ok(fmtTransient.summary.includes('连接 GitHub 临时中断'));
+    assert.ok(fmtTransient.summary.includes('未必失效'));
+    assert.ok(!fmtTransient.summary.includes('token in keyring is invalid'));
+    assert.ok(!fmtTransient.summary.includes('Command failed:'));
+
+    const eofErr = Object.assign(new Error(`Command failed: gh auth status\n${eofText}`), {
+      stderr: eofText,
+      stdout: '',
+    });
+
+    const eofAuth = await checkGhAuth({
+      db,
+      retryOnTransient: false,
+      runnerFn: async () => {
+        throw eofErr;
+      },
+    });
+    assert.equal(eofAuth.ok, false);
+    assert.equal(eofAuth.transient, true);
+    assert.equal(eofAuth.userLogin, 'yuec');
+    assert.ok(eofAuth.summary.includes('unexpected EOF'));
+    assert.ok(!eofAuth.summary.includes('token in keyring is invalid'));
+
+    // 2. Automatic single retry recovers cleanly on transient EOF
+    let retryCalls = 0;
+    const recoveredAuth = await checkGhAuth({
+      db,
+      retryOnTransient: true,
+      retryDelayMs: 0,
+      runnerFn: async () => {
+        retryCalls += 1;
+        if (retryCalls === 1) throw eofErr;
+        return {
+          stdout: 'github.com\n  ✓ Logged in to github.com account yuec (keyring)\n  - Active account: true\n',
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(retryCalls, 2);
+    assert.equal(recoveredAuth.ok, true);
+    assert.equal(recoveredAuth.transient, false);
+    assert.equal(recoveredAuth.userLogin, 'yuec');
+
+    // 3. Non-transient failure omits duplicated stderr / Command failed wrapper
+    const badCredText = 'github.com\n  X Failed to log in to github.com account baduser\n  - HTTP 401: Bad credentials';
+    const badCredErr = Object.assign(new Error(`Command failed: gh auth status\n${badCredText}`), {
+      stderr: badCredText,
+      stdout: '',
+    });
+    const permFail = await checkGhAuth({
+      db,
+      retryOnTransient: false,
+      runnerFn: async () => {
+        throw badCredErr;
+      },
+    });
+    assert.equal(permFail.ok, false);
+    assert.equal(permFail.transient, false);
+    assert.ok(!permFail.summary.includes('Command failed:'));
+    assert.equal(permFail.summary.split('HTTP 401: Bad credentials').length - 1, 1);
+
+    // 4. Differentiated cache TTLs: 10s transient, 30s permanent failure, 5m success
+    let runnerMode = 'eof';
+    let syncCalls = 0;
+    const clientOpts = {
+      retryOnTransient: false,
+      runnerFn: async () => {
+        syncCalls += 1;
+        if (runnerMode === 'eof') throw eofErr;
+        if (runnerMode === 'perm') throw badCredErr;
+        return {
+          stdout: 'github.com\n  ✓ Logged in to github.com account yuec (keyring)\n  - Active account: true\n',
+          stderr: '',
+        };
+      },
+    };
+
+    const t0 = 1_000_000;
+    const c1 = await resolveGhAuthCached(db, { clientOpts, nowMs: t0 });
+    assert.equal(c1.ok, false);
+    assert.equal(c1.transient, true);
+    assert.equal(syncCalls, 1);
+
+    // Within 10s -> cached transient failure reused
+    await resolveGhAuthCached(db, { clientOpts, nowMs: t0 + 5_000 });
+    assert.equal(syncCalls, 1);
+
+    // After 11s -> transient failure expires -> hits non-transient failure (30s TTL)
+    runnerMode = 'perm';
+    const c2 = await resolveGhAuthCached(db, { clientOpts, nowMs: t0 + 11_000 });
+    assert.equal(c2.ok, false);
+    assert.equal(c2.transient, false);
+    assert.equal(syncCalls, 2);
+
+    // At +15s from c2 -> still cached (30s TTL)
+    await resolveGhAuthCached(db, { clientOpts, nowMs: t0 + 26_000 });
+    assert.equal(syncCalls, 2);
+
+    // At +31s from c2 -> expires and succeeds (5m TTL)
+    runnerMode = 'ok';
+    const c3 = await resolveGhAuthCached(db, { clientOpts, nowMs: t0 + 42_000 });
+    assert.equal(c3.ok, true);
+    assert.equal(syncCalls, 3);
+
+    // At +60s from c3 -> success still cached
+    await resolveGhAuthCached(db, { clientOpts, nowMs: t0 + 102_000 });
+    assert.equal(syncCalls, 3);
+
+    // At +301s from c3 -> success cache expires
+    await resolveGhAuthCached(db, { clientOpts, nowMs: t0 + 343_000 });
+    assert.equal(syncCalls, 4);
+
+    // 5. Built UI contains live quick rules switches, retires raw YAML <pre> box, and has zero U+00B7
+    const html = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+    const sheetSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'settings-sheet.tsx'),
+      'utf8'
+    );
+    assert.ok(sheetSrc.includes('当前仓库唤醒规则'));
+    assert.ok(
+      html.includes('gw-qr-mentions') &&
+        html.includes('gw-qr-workflows') &&
+        html.includes('gw-qr-pinned')
+    );
+    assert.ok(!html.includes('max-h-[260px]'));
+    assert.ok(!html.includes('\u00b7'));
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
