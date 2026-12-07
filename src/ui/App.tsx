@@ -54,6 +54,7 @@ import type {
   GlobalConfig,
   HostCaps,
   ImportPreviewPayload,
+  PaneWakeupOwner,
   PendingPaneWakeup,
   ProjectConfig,
   QuoteState,
@@ -67,7 +68,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.6';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.7';
 
 const PANE_ID =
   globalThis.crypto?.randomUUID?.() ||
@@ -109,6 +110,8 @@ export default function WakeupApp() {
   const [ghAuth, setGhAuth] = React.useState<GhAuthInfo | null>(null);
   const [agentApi, setAgentApi] = React.useState<AgentApiInfo | null>(null);
   const [wakeupLogs, setWakeupLogs] = React.useState<WakeupLogEntry[]>([]);
+  const [paneWakeupOwners, setPaneWakeupOwners] = React.useState<Record<string, PaneWakeupOwner>>({});
+  const [pendingPaneCounts, setPendingPaneCounts] = React.useState<Record<string, number>>({});
   const [serverPluginVersion, setServerPluginVersion] = React.useState<string | null>(null);
   const [serverBootVersion, setServerBootVersion] = React.useState<string | null>(null);
   const [legacyServerDetected, setLegacyServerDetected] = React.useState(false);
@@ -167,6 +170,11 @@ export default function WakeupApp() {
   const activeSessionRef = React.useRef<SessionItem | null>(null);
   const capabilitiesRef = React.useRef<HostCaps | null>(null);
   const autoSelectScopeRef = React.useRef<string>('');
+  const lockedWakeupProjectIdRef = React.useRef<string>('');
+  const lastSyncedServerProjectRef = React.useRef<string>('');
+  const autoLockedConvProjectRef = React.useRef<string>('');
+  const userPausedProjectsRef = React.useRef<Set<string>>(new Set());
+  const scopeEpochRef = React.useRef(0);
 
   activeSessionRef.current = activeSession;
   capabilitiesRef.current = capabilities;
@@ -247,6 +255,12 @@ export default function WakeupApp() {
     if ('ghAuth' in data && data.ghAuth) setGhAuth(data.ghAuth);
     if (data.agentApi) setAgentApi(data.agentApi);
     if (Array.isArray(data.wakeupLogs)) setWakeupLogs(data.wakeupLogs);
+    if (data.paneWakeupOwners && typeof data.paneWakeupOwners === 'object') {
+      setPaneWakeupOwners(data.paneWakeupOwners);
+    }
+    if (data.pendingPaneCounts && typeof data.pendingPaneCounts === 'object') {
+      setPendingPaneCounts(data.pendingPaneCounts);
+    }
     if (data.pluginVersion) setServerPluginVersion(data.pluginVersion);
     if (data.serverVersion) setServerBootVersion(data.serverVersion);
     if (typeof data.seq === 'number') seqRef.current = data.seq;
@@ -273,15 +287,20 @@ export default function WakeupApp() {
   );
 
   const dispatchPendingPaneWakeups = React.useCallback(
-    async (items: PendingPaneWakeup[]) => {
+    async (items: PendingPaneWakeup[], expectedProjectId: string) => {
+      const targetPid = String(expectedProjectId || '').trim();
+      if (!targetPid) return;
       if (!Array.isArray(items) || items.length === 0) return;
       if (!capabilitiesRef.current?.message) return;
+      if (lockedWakeupProjectIdRef.current !== targetPid) return;
 
       for (const item of items) {
+        if (item.project_id !== targetPid) continue;
+        if (lockedWakeupProjectIdRef.current !== targetPid) break;
         try {
           const claim = (await callAppTool(
             'app_claim_pane_wakeup',
-            { eventKey: item.event_key, paneId: PANE_ID },
+            { eventKey: item.event_key, paneId: PANE_ID, projectId: targetPid },
             { applyPayload: false }
           )) as { claimed?: boolean } | undefined;
           if (!claim?.claimed) continue;
@@ -297,13 +316,17 @@ export default function WakeupApp() {
           const ok = !res?.isError;
           await callAppTool('app_finish_pane_wakeup', {
             eventKey: item.event_key,
+            paneId: PANE_ID,
+            projectId: targetPid,
             status: ok ? 'sent' : 'failed',
-            detail: ok ? '已通过 active-pane 投递至当前对话' : '宿主拒绝 sendMessage',
+            detail: ok ? '已通过 active-pane 锁仓投递至当前对话' : '宿主拒绝 sendMessage',
           });
           if (ok) showToast(`已投递 active-pane 唤醒: #${item.number}`);
         } catch (err) {
           await callAppTool('app_finish_pane_wakeup', {
             eventKey: item.event_key,
+            paneId: PANE_ID,
+            projectId: targetPid,
             status: 'failed',
             detail: err instanceof Error ? err.message : 'dispatch error',
           }).catch(() => {});
@@ -317,11 +340,13 @@ export default function WakeupApp() {
     if (pollingRef.current) return;
     pollingRef.current = true;
     try {
+      const targetProjectId = lockedWakeupProjectIdRef.current;
       const res = await callAppTool(
         'app_poll_updates',
         {
           lastSeq: seqRef.current,
           paneId: PANE_ID,
+          projectId: targetProjectId || undefined,
           sessionKey: activeSessionRef.current?.session_key || undefined,
         },
         { applyPayload: false }
@@ -335,11 +360,21 @@ export default function WakeupApp() {
           }
         } else {
           if (res.sidecar) setSidecar(res.sidecar);
+          if (res.paneWakeupOwners && typeof res.paneWakeupOwners === 'object') {
+            setPaneWakeupOwners(res.paneWakeupOwners);
+          }
+          if (res.pendingPaneCounts && typeof res.pendingPaneCounts === 'object') {
+            setPendingPaneCounts(res.pendingPaneCounts);
+          }
           if (res.pluginVersion) setServerPluginVersion(res.pluginVersion);
           if (res.serverVersion) setServerBootVersion(res.serverVersion);
         }
-        if (Array.isArray(res.pendingPaneWakeups) && res.pendingPaneWakeups.length > 0) {
-          await dispatchPendingPaneWakeups(res.pendingPaneWakeups);
+        if (
+          targetProjectId &&
+          Array.isArray(res.pendingPaneWakeups) &&
+          res.pendingPaneWakeups.length > 0
+        ) {
+          await dispatchPendingPaneWakeups(res.pendingPaneWakeups, targetProjectId);
         }
       }
     } catch {
@@ -431,6 +466,14 @@ export default function WakeupApp() {
     return () => {
       alive = false;
       if (pollTimer) clearTimeout(pollTimer);
+      if (connectedRef.current && capabilitiesRef.current?.message) {
+        void mcpApp
+          .callServerTool({
+            name: 'app_set_pane_scope',
+            arguments: { paneId: PANE_ID, projectId: '', receiveWakeup: false },
+          })
+          .catch(() => {});
+      }
     };
   }, [callAppTool, mcpApp, mergePayload, pollLoop, showToast]);
 
@@ -545,6 +588,171 @@ export default function WakeupApp() {
     () => new Set(scopedProjects.map((p) => p.id)),
     [scopedProjects]
   );
+
+  const effectiveLockedProjectId = React.useMemo(() => {
+    if (!isConversationPane || isDemoActive) return '';
+    if (repoScope !== 'auto' && repoScope !== 'all') {
+      return projects.some((p) => p.id === repoScope && !p.isDemo) ? repoScope : '';
+    }
+    if (
+      repoScope === 'auto' &&
+      workspaceSource === 'conversation' &&
+      activeWorkspace?.projectIds?.length === 1
+    ) {
+      const exactPid = activeWorkspace.projectIds[0];
+      return projects.some((p) => p.id === exactPid && !p.isDemo) ? exactPid : '';
+    }
+    return '';
+  }, [
+    activeWorkspace?.projectIds,
+    isConversationPane,
+    isDemoActive,
+    projects,
+    repoScope,
+    workspaceSource,
+  ]);
+  lockedWakeupProjectIdRef.current = effectiveLockedProjectId;
+
+  const syncPaneScope = React.useCallback(
+    async (
+      nextProjectId: string,
+      opts: {
+        claimIfUnowned?: boolean;
+        forceTakeover?: boolean;
+        receiveWakeup?: boolean;
+      } = {}
+    ): Promise<UiPayload | undefined> => {
+      if (!connectedRef.current || !capabilitiesRef.current?.message) return undefined;
+      const cleanPid = String(nextProjectId || '').trim();
+      lockedWakeupProjectIdRef.current = cleanPid;
+      lastSyncedServerProjectRef.current = cleanPid;
+      const epoch = ++scopeEpochRef.current;
+      try {
+        const res = await callAppTool('app_set_pane_scope', {
+          paneId: PANE_ID,
+          projectId: cleanPid,
+          sessionKey: activeSessionRef.current?.session_key || undefined,
+          ...opts,
+        });
+        if (
+          epoch === scopeEpochRef.current &&
+          cleanPid &&
+          res?.paneScope?.owned &&
+          Array.isArray(res.pendingPaneWakeups) &&
+          res.pendingPaneWakeups.length > 0
+        ) {
+          await dispatchPendingPaneWakeups(res.pendingPaneWakeups, cleanPid);
+        }
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/app_set_pane_scope|unknown tool|not found/i.test(msg)) {
+          setLegacyServerDetected(true);
+        }
+        return undefined;
+      }
+    },
+    [callAppTool, dispatchPendingPaneWakeups]
+  );
+
+  const handleRepoScopeChange = React.useCallback(
+    async (nextScope: string) => {
+      setRepoScope(nextScope);
+      if (!isConversationPane || isDemoActive) return;
+
+      if (nextScope === 'all') {
+        autoLockedConvProjectRef.current = '';
+        await syncPaneScope('', { receiveWakeup: false });
+        return;
+      }
+
+      if (nextScope === 'auto') {
+        if (
+          workspaceSource === 'conversation' &&
+          activeWorkspace?.projectIds?.length === 1
+        ) {
+          const exactPid = activeWorkspace.projectIds[0];
+          if (!userPausedProjectsRef.current.has(exactPid)) {
+            autoLockedConvProjectRef.current = exactPid;
+            await syncPaneScope(exactPid, { claimIfUnowned: true });
+            return;
+          }
+        }
+        await syncPaneScope('', { receiveWakeup: false });
+        return;
+      }
+
+      userPausedProjectsRef.current.delete(nextScope);
+      const res = await syncPaneScope(nextScope, { claimIfUnowned: true });
+      const proj = projects.find((p) => p.id === nextScope);
+      const label = proj?.alias || proj?.repo || nextScope;
+      if (res?.paneScope?.conflict) {
+        showToast(`已锁定 ${label}（另一窗格正在接收唤醒，可点击切到此窗格）`);
+      } else if (res?.paneScope?.owned) {
+        showToast(`已锁定 ${label}，由本窗格接收该仓唤醒`);
+      }
+    },
+    [
+      activeWorkspace?.projectIds,
+      isConversationPane,
+      isDemoActive,
+      projects,
+      showToast,
+      syncPaneScope,
+      workspaceSource,
+    ]
+  );
+
+  const handleTogglePaneReceive = React.useCallback(
+    async (projectId: string, enable: boolean) => {
+      const pid = String(projectId || '').trim();
+      if (!pid || !isConversationPane || isDemoActive) return;
+      if (enable) {
+        userPausedProjectsRef.current.delete(pid);
+        setRepoScope(pid);
+        const res = await syncPaneScope(pid, {
+          forceTakeover: true,
+          receiveWakeup: true,
+        });
+        if (res?.paneScope?.owned) {
+          showToast('已由本窗格接管该仓库唤醒');
+        }
+      } else {
+        userPausedProjectsRef.current.add(pid);
+        await syncPaneScope(pid, { receiveWakeup: false });
+        showToast('已暂停本窗格接收唤醒（仅浏览）');
+      }
+    },
+    [isConversationPane, isDemoActive, showToast, syncPaneScope]
+  );
+
+  React.useEffect(() => {
+    if (!connectedRef.current || !isConversationPane || bootPhase !== 'ready') return;
+    if (isDemoActive || !effectiveLockedProjectId) {
+      if (lastSyncedServerProjectRef.current !== '') {
+        autoLockedConvProjectRef.current = '';
+        void syncPaneScope('', { receiveWakeup: false });
+      }
+      return;
+    }
+    if (
+      repoScope === 'auto' &&
+      workspaceSource === 'conversation' &&
+      autoLockedConvProjectRef.current !== effectiveLockedProjectId &&
+      !userPausedProjectsRef.current.has(effectiveLockedProjectId)
+    ) {
+      autoLockedConvProjectRef.current = effectiveLockedProjectId;
+      void syncPaneScope(effectiveLockedProjectId, { claimIfUnowned: true });
+    }
+  }, [
+    bootPhase,
+    effectiveLockedProjectId,
+    isConversationPane,
+    isDemoActive,
+    repoScope,
+    syncPaneScope,
+    workspaceSource,
+  ]);
 
   const visibleActiveSession = React.useMemo(
     () =>
@@ -706,8 +914,16 @@ export default function WakeupApp() {
       const res = await callAppTool('app_trigger_issue', { sessionKey });
       const tr = res?.triggerResult;
       if (tr?.routeMode === 'active-pane') {
-        showToast('已入队 active-pane，正在投递到当前对话...');
-        await pollLoop();
+        const targetSess = sessions.find((s) => s.session_key === sessionKey);
+        const targetPid = targetSess?.project_id || '';
+        if (targetPid && lockedWakeupProjectIdRef.current === targetPid) {
+          showToast('已入队 active-pane，正在尝试投递到当前对话...');
+          await pollLoop();
+        } else if (targetPid && paneWakeupOwners[targetPid]?.paneId) {
+          showToast('已入队，将投递到当前接收该仓库的侧栏窗格');
+        } else {
+          showToast('已入队待投递：请先在本侧栏锁定该仓库并开启接收');
+        }
       } else if (tr?.triggered) {
         const modeTag = tr.simulated ? '示例模拟' : tr.routeMode;
         showToast(`已唤醒 (${modeTag})${tr.conversationId ? ` -> ${tr.conversationId.slice(0, 8)}` : ''}`);
@@ -907,7 +1123,7 @@ export default function WakeupApp() {
       const reg = summary?.registeredCount || 0;
       if (cnt > 0) {
         if (summary?.scanSource === 'manual' && summary?.projectIds?.[0]) {
-          setRepoScope(summary.projectIds[0]);
+          void handleRepoScopeChange(summary.projectIds[0]);
         }
         showToast(
           reg > 0
@@ -1013,6 +1229,18 @@ export default function WakeupApp() {
   const sidebarVisible = isMobile ? mobileView === 'list' : !sidebarCollapsed;
   const detailVisible = isMobile ? mobileView === 'detail' : true;
   const collapseComments = config?.collapseBotNoise !== false;
+  const viewedSingleProject =
+    !isDemoActive && isConversationPane && scopedProjects.length === 1 ? scopedProjects[0] : null;
+  const viewedPendingPaneCount = viewedSingleProject
+    ? Number(pendingPaneCounts[viewedSingleProject.id] || 0)
+    : 0;
+  const isOwningViewedSingle = Boolean(
+    viewedSingleProject && paneWakeupOwners[viewedSingleProject.id]?.paneId === PANE_ID
+  );
+  const viewedOtherOwner =
+    viewedSingleProject && !isOwningViewedSingle
+      ? paneWakeupOwners[viewedSingleProject.id]
+      : undefined;
 
   const isBooting = bootPhase === 'connecting' || bootPhase === 'loading';
   const showTopProgress = isBooting || syncingAll || loadingSession;
@@ -1172,6 +1400,22 @@ export default function WakeupApp() {
           </div>
         )}
 
+        {!isBooting && !isDemoActive && viewedSingleProject && viewedPendingPaneCount > 0 && !isOwningViewedSingle && (
+          <div className="flex min-h-[30px] shrink-0 items-center justify-between gap-2 border-b bg-amber-500/12 px-3 py-1 text-[11.5px] text-amber-800 dark:text-amber-300">
+            <span className="truncate">
+              {`「${viewedSingleProject.alias || viewedSingleProject.repo}」有 ${viewedPendingPaneCount} 条待投递唤醒（本窗格未接管接收）`}
+            </span>
+            <Button
+              variant="outline"
+              size="xs"
+              className="h-5 shrink-0 px-2 text-[11px]"
+              onClick={() => void handleTogglePaneReceive(viewedSingleProject.id, true)}
+            >
+              {viewedOtherOwner ? '接管并投递' : '锁定并接收'}
+            </Button>
+          </div>
+        )}
+
         {!isBooting && isDemoActive && (
           <div className="flex min-h-[30px] shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-muted/50 px-3 py-1 text-[11.5px] text-muted-foreground">
             <span className="truncate">
@@ -1254,7 +1498,15 @@ export default function WakeupApp() {
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             repoScope={repoScope}
-            onRepoScopeChange={setRepoScope}
+            onRepoScopeChange={(scope) => void handleRepoScopeChange(scope)}
+            paneId={PANE_ID}
+            isConversationPane={isConversationPane}
+            isDemoActive={isDemoActive}
+            wakeupEnabled={wakeOn}
+            effectiveLockedProjectId={effectiveLockedProjectId}
+            paneWakeupOwners={paneWakeupOwners}
+            pendingPaneCounts={pendingPaneCounts}
+            onTogglePaneReceive={(pid, enable) => void handleTogglePaneReceive(pid, enable)}
             unsupportedNotice={unsupportedWorkspaceInfo}
             filterChip={filterChip}
             onFilterChipChange={setFilterChip}
@@ -1337,7 +1589,7 @@ export default function WakeupApp() {
                           <Button
                             variant="outline"
                             size="sm"
-                            onClick={() => setRepoScope('all')}
+                            onClick={() => void handleRepoScopeChange('all')}
                           >
                             查看已监控的 GitHub 仓库 ({projects.length})
                           </Button>
@@ -1382,7 +1634,7 @@ export default function WakeupApp() {
                           <Button
                             variant="ghost"
                             size="sm"
-                            onClick={() => setRepoScope('all')}
+                            onClick={() => void handleRepoScopeChange('all')}
                           >
                             查看全部仓库 ({projects.length})
                           </Button>
@@ -1711,7 +1963,14 @@ export default function WakeupApp() {
           workspaceSource={workspaceSource}
           lastDetectedWorkspace={lastDetectedWorkspace}
           repoScope={repoScope}
-          onRepoScopeChange={setRepoScope}
+          onRepoScopeChange={(scope) => void handleRepoScopeChange(scope)}
+          paneId={PANE_ID}
+          isConversationPane={isConversationPane}
+          isDemoActive={isDemoActive}
+          effectiveLockedProjectId={effectiveLockedProjectId}
+          paneWakeupOwners={paneWakeupOwners}
+          pendingPaneCounts={pendingPaneCounts}
+          onTogglePaneReceive={(pid, enable) => void handleTogglePaneReceive(pid, enable)}
           serverOutdated={serverOutdated}
           serverVersion={serverBootVersion}
           clientVersion={CLIENT_UI_VERSION}

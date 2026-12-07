@@ -306,8 +306,14 @@ export async function dispatchWakeupEvent(
   }
 
   if (routeMode === 'active-pane') {
+    const hasOwner =
+      typeof db.hasLivePaneWakeupOwner === 'function'
+        ? db.hasLivePaneWakeupOwner(project.id, { nowMs })
+        : false;
     db.updateWakeupStatus(effectiveEventKey, 'pending_pane', {
-      detail: '等待激活侧栏认领',
+      detail: hasOwner
+        ? '等待已锁定该仓库的侧栏认领'
+        : '等待已锁定该仓库的侧栏认领（当前无在线接收窗格）',
       targetConversationId: '',
       nextRetryAt: 0,
       ...(promptOverride ? { promptPreview: prompt } : {}),
@@ -316,11 +322,24 @@ export async function dispatchWakeupEvent(
       pending_wakeup: true,
       pending_action: action,
     });
+    if (!hasOwner && cfg?.notifyDesktop !== false) {
+      const notifyRunner =
+        notifyFn || ((t, b) => sendDesktopNotification(t, b, { execFn: runExec }));
+      try {
+        await notifyRunner(
+          `${project.alias || project.repo}: ${action} #${session.number}`,
+          `请打开侧栏并锁定该仓库以接收唤醒 (${session.title || session.html_url})`
+        );
+      } catch {
+        // desktop notification must not block queueing
+      }
+    }
     return {
       triggered: true,
       routeMode: 'active-pane',
       status: 'pending_pane',
       eventKey: effectiveEventKey,
+      hasLiveOwner: hasOwner,
       prompt,
     };
   }

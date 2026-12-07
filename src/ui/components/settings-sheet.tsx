@@ -29,6 +29,7 @@ import type {
   GlobalConfig,
   ImportPreviewPayload,
   LabelMapping,
+  PaneWakeupOwner,
   ProjectConfig,
   SidecarHealth,
   WakeupLogEntry,
@@ -48,6 +49,13 @@ export interface SettingsSheetProps {
   lastDetectedWorkspace: WorkspaceContext | null;
   repoScope: string;
   onRepoScopeChange: (scope: string) => void;
+  paneId?: string;
+  isConversationPane?: boolean;
+  isDemoActive?: boolean;
+  effectiveLockedProjectId?: string;
+  paneWakeupOwners?: Record<string, PaneWakeupOwner>;
+  pendingPaneCounts?: Record<string, number>;
+  onTogglePaneReceive?: (projectId: string, enable: boolean) => void;
   serverOutdated?: boolean;
   serverVersion?: string | null;
   clientVersion?: string;
@@ -97,9 +105,16 @@ export function SettingsSheet({
   lastDetectedWorkspace,
   repoScope,
   onRepoScopeChange,
+  paneId = '',
+  isConversationPane = false,
+  isDemoActive = false,
+  effectiveLockedProjectId = '',
+  paneWakeupOwners = {},
+  pendingPaneCounts = {},
+  onTogglePaneReceive,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.6',
+  clientVersion = '1.6.7',
   sidecar,
   ghAuth,
   agentApi,
@@ -517,7 +532,7 @@ export function SettingsSheet({
                               ))}
                         </div>
                         <p className="text-[11px] text-muted-foreground">
-                          自动唤醒与 @提及 仍对已启用项目正常生效；切换到 GitHub 仓库对话时会自动识别。
+                          仅自动识别仓库归属，绝不会向未锁仓的对话投递唤醒；切换到 GitHub 仓库对话或锁定单仓后才会开启当前窗格接收。
                         </p>
                       </div>
                     );
@@ -630,8 +645,78 @@ export function SettingsSheet({
                         )}
                       </div>
                     </div>
+                    {isConversationPane && !isDemoActive && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/35 px-2 py-1.5 text-[11px]">
+                        {(() => {
+                          if (!effectiveLockedProjectId) {
+                            return (
+                              <span className="text-muted-foreground">
+                                当前为只读浏览模式，不会认领或注入任何仓库的唤醒消息；点击上方某个仓库即可锁定并由本窗格独占接收。
+                              </span>
+                            );
+                          }
+                          const owner = paneWakeupOwners[effectiveLockedProjectId];
+                          const pendingCnt = Number(pendingPaneCounts[effectiveLockedProjectId] || 0);
+                          if (owner?.paneId === paneId) {
+                            return (
+                              <>
+                                <span className="flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                                  本窗格正在独占接收该仓库的 active-pane 唤醒
+                                </span>
+                                {onTogglePaneReceive && (
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    onClick={() => onTogglePaneReceive(effectiveLockedProjectId, false)}
+                                  >
+                                    暂停接收
+                                  </Button>
+                                )}
+                              </>
+                            );
+                          }
+                          if (owner) {
+                            return (
+                              <>
+                                <span className="text-amber-800 dark:text-amber-300">
+                                  另一侧栏窗格 ({owner.paneId.slice(0, 6)}) 正在接收该仓库唤醒
+                                  {pendingCnt > 0 ? `，当前有 ${pendingCnt} 条待投递` : ''}
+                                </span>
+                                {onTogglePaneReceive && (
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    onClick={() => onTogglePaneReceive(effectiveLockedProjectId, true)}
+                                  >
+                                    切到此窗格接收
+                                  </Button>
+                                )}
+                              </>
+                            );
+                          }
+                          return (
+                            <>
+                              <span className="text-muted-foreground">
+                                本窗格已锁定该仓库（当前暂停接收，仅浏览）
+                                {pendingCnt > 0 ? `，有 ${pendingCnt} 条待投递` : ''}
+                              </span>
+                              {onTogglePaneReceive && (
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={() => onTogglePaneReceive(effectiveLockedProjectId, true)}
+                                >
+                                  开启接收
+                                </Button>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    )}
                     <p className="text-[11px] leading-snug text-muted-foreground">
-                      提示：新建空白对话需发送首条消息后才会触发工作区 Hook；未发消息或切换历史对话时，可直接点选上方仓库锁定当前面板（不受后台运行会话干扰）。
+                      严格锁仓模式：Hook 仅自动发现仓库；active-pane 唤醒必须在本窗格显式锁定单仓并成为独占接收者后才会投递，绝不跨仓抢单。
                     </p>
                   </div>
                 )}

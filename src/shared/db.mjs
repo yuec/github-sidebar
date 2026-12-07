@@ -1,6 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { getDbPath } from './paths.mjs';
 
+export const PANE_OWNER_TTL_MS = 90_000;
+
 let sharedDb = null;
 
 function parseJsonSafe(str, fallback = null) {
@@ -138,7 +140,15 @@ export function openDatabase(dbPath = getDbPath()) {
     CREATE TABLE IF NOT EXISTS pane_sessions (
       pane_id TEXT PRIMARY KEY,
       session_key TEXT DEFAULT '',
+      project_id TEXT NOT NULL DEFAULT '',
+      receive_wakeup INTEGER NOT NULL DEFAULT 0,
       last_seen_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS pane_wakeup_owners (
+      project_id TEXT PRIMARY KEY,
+      pane_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS http_etag_cache (
@@ -162,6 +172,19 @@ export function openDatabase(dbPath = getDbPath()) {
     db.exec('ALTER TABLE wakeup_log ADD COLUMN next_retry_at INTEGER NOT NULL DEFAULT 0;');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_wakeup_log_retry ON wakeup_log (status, next_retry_at);');
+
+  const psCols = new Set(
+    db
+      .prepare('PRAGMA table_info(pane_sessions)')
+      .all()
+      .map((c) => String(c.name))
+  );
+  if (!psCols.has('project_id')) {
+    db.exec("ALTER TABLE pane_sessions ADD COLUMN project_id TEXT NOT NULL DEFAULT '';");
+  }
+  if (!psCols.has('receive_wakeup')) {
+    db.exec('ALTER TABLE pane_sessions ADD COLUMN receive_wakeup INTEGER NOT NULL DEFAULT 0;');
+  }
 
   return wrapDb(db);
 }
@@ -1011,8 +1034,60 @@ function wrapDb(db) {
     return changes;
   }
 
-  function listPendingPaneWakeups(limit = 10, { reclaimStaleMs = 60_000, nowMs = Date.now() } = {}) {
+  function listPendingPaneWakeups(
+    limit = 10,
+    {
+      reclaimStaleMs = 60_000,
+      nowMs = Date.now(),
+      projectId = '',
+      paneId = '',
+      requireOwner = false,
+      ownerMaxAgeMs = PANE_OWNER_TTL_MS,
+    } = {}
+  ) {
     reclaimStalePaneWakeups(reclaimStaleMs, nowMs);
+    const lim = Math.max(1, Math.min(50, Number(limit) || 10));
+    const pid = String(projectId || '').trim();
+    const pane = String(paneId || '').trim();
+    if (requireOwner) {
+      if (!pid || !pane) return [];
+      const ownerCutoff = Number(nowMs) - Math.max(1000, Number(ownerMaxAgeMs) || PANE_OWNER_TTL_MS);
+      return db
+        .prepare(`
+          SELECT w.id, w.event_key, w.project_id, w.session_key, w.repo, w.number, w.kind,
+                 w.matched_rule, w.route_mode, w.target_conversation_id, w.status,
+                 w.detail, w.prompt_preview, w.retry_count, w.next_retry_at, w.created_at, w.updated_at
+          FROM wakeup_log w
+          WHERE w.status = 'pending_pane'
+            AND w.project_id = ?
+            AND EXISTS (
+              SELECT 1
+              FROM pane_wakeup_owners o
+              JOIN pane_sessions s ON s.pane_id = o.pane_id
+              WHERE o.project_id = w.project_id
+                AND o.pane_id = ?
+                AND s.project_id = o.project_id
+                AND s.receive_wakeup = 1
+                AND s.last_seen_at >= ?
+            )
+          ORDER BY w.created_at ASC, w.id ASC
+          LIMIT ?
+        `)
+        .all(pid, pane, ownerCutoff, lim);
+    }
+    if (pid) {
+      return db
+        .prepare(`
+          SELECT id, event_key, project_id, session_key, repo, number, kind,
+                 matched_rule, route_mode, target_conversation_id, status,
+                 detail, prompt_preview, retry_count, next_retry_at, created_at, updated_at
+          FROM wakeup_log
+          WHERE status = 'pending_pane' AND project_id = ?
+          ORDER BY created_at ASC, id ASC
+          LIMIT ?
+        `)
+        .all(pid, lim);
+    }
     return db
       .prepare(`
         SELECT id, event_key, project_id, session_key, repo, number, kind,
@@ -1023,7 +1098,26 @@ function wrapDb(db) {
         ORDER BY created_at ASC, id ASC
         LIMIT ?
       `)
-      .all(Math.max(1, Math.min(50, Number(limit) || 10)));
+      .all(lim);
+  }
+
+  function countPendingPaneWakeupsByProject({ reclaimStaleMs = 60_000, nowMs = Date.now() } = {}) {
+    reclaimStalePaneWakeups(reclaimStaleMs, nowMs);
+    const rows = db
+      .prepare(`
+        SELECT project_id, COUNT(*) AS cnt
+        FROM wakeup_log
+        WHERE status = 'pending_pane'
+        GROUP BY project_id
+      `)
+      .all();
+    const out = {};
+    for (const r of rows) {
+      if (r.project_id) {
+        out[String(r.project_id)] = Number(r.cnt || 0);
+      }
+    }
+    return out;
   }
 
   function listDueWakeups(nowMs = Date.now(), limit = 20) {
@@ -1042,14 +1136,57 @@ function wrapDb(db) {
       .all(Number(nowMs), Math.max(1, Math.min(100, Number(limit) || 20)));
   }
 
-  function claimPendingPaneWakeup(eventKey, paneId) {
+  function claimPendingPaneWakeup(
+    eventKey,
+    paneId,
+    { projectId = '', requireOwner = false, ownerMaxAgeMs = PANE_OWNER_TTL_MS, nowMs = Date.now() } = {}
+  ) {
+    const ev = String(eventKey || '').trim();
+    const pane = String(paneId || '').trim();
+    const pid = String(projectId || '').trim();
+    const now = Number(nowMs);
+    if (!ev || !pane) return false;
+    if (requireOwner) {
+      if (!pid) return false;
+      const ownerCutoff = now - Math.max(1000, Number(ownerMaxAgeMs) || PANE_OWNER_TTL_MS);
+      const res = db
+        .prepare(`
+          UPDATE wakeup_log
+          SET status = 'claiming_pane', target_conversation_id = ?, updated_at = ?
+          WHERE event_key = ?
+            AND status = 'pending_pane'
+            AND project_id = ?
+            AND EXISTS (
+              SELECT 1
+              FROM pane_wakeup_owners o
+              JOIN pane_sessions s ON s.pane_id = o.pane_id
+              WHERE o.project_id = wakeup_log.project_id
+                AND o.pane_id = ?
+                AND s.project_id = o.project_id
+                AND s.receive_wakeup = 1
+                AND s.last_seen_at >= ?
+            )
+        `)
+        .run(pane, now, ev, pid, pane, ownerCutoff);
+      return Number(res.changes || 0) > 0;
+    }
+    if (pid) {
+      const res = db
+        .prepare(`
+          UPDATE wakeup_log
+          SET status = 'claiming_pane', target_conversation_id = ?, updated_at = ?
+          WHERE event_key = ? AND status = 'pending_pane' AND project_id = ?
+        `)
+        .run(pane, now, ev, pid);
+      return Number(res.changes || 0) > 0;
+    }
     const res = db
       .prepare(`
         UPDATE wakeup_log
         SET status = 'claiming_pane', target_conversation_id = ?, updated_at = ?
         WHERE event_key = ? AND status = 'pending_pane'
       `)
-      .run(String(paneId || ''), Date.now(), String(eventKey));
+      .run(pane, now, ev);
     return Number(res.changes || 0) > 0;
   }
 
@@ -1106,22 +1243,218 @@ function wrapDb(db) {
     return { cleared: Number(res.changes || 0) };
   }
 
-  function touchPaneSession(paneId, sessionKey = '') {
-    if (!paneId) return;
+  function touchPaneSession(paneId, sessionKey = '', opts = {}) {
+    const pane = String(paneId || '').trim();
+    if (!pane) return;
+    const sk = String(sessionKey || '');
+    const nowMs = opts?.nowMs !== undefined ? Number(opts.nowMs) : Date.now();
+    const hasPid = opts?.projectId !== undefined;
+    const hasRecv = opts?.receiveWakeup !== undefined;
+    if (!hasPid && !hasRecv) {
+      db.prepare(`
+        INSERT INTO pane_sessions (pane_id, session_key, last_seen_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(pane_id) DO UPDATE SET
+          session_key = excluded.session_key,
+          last_seen_at = excluded.last_seen_at
+      `).run(pane, sk, nowMs);
+      return;
+    }
+    const existing = db
+      .prepare('SELECT project_id, receive_wakeup FROM pane_sessions WHERE pane_id = ?')
+      .get(pane);
+    const nextPid = hasPid ? String(opts.projectId || '').trim() : String(existing?.project_id || '');
+    const nextRecv = hasRecv ? (opts.receiveWakeup ? 1 : 0) : Number(existing?.receive_wakeup || 0);
     db.prepare(`
-      INSERT INTO pane_sessions (pane_id, session_key, last_seen_at)
-      VALUES (?, ?, ?)
+      INSERT INTO pane_sessions (pane_id, session_key, project_id, receive_wakeup, last_seen_at)
+      VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(pane_id) DO UPDATE SET
         session_key = excluded.session_key,
+        project_id = excluded.project_id,
+        receive_wakeup = excluded.receive_wakeup,
         last_seen_at = excluded.last_seen_at
-    `).run(String(paneId), String(sessionKey || ''), Date.now());
+    `).run(pane, sk, nextPid, nextRecv, nowMs);
   }
 
-  function listActivePaneSessions(maxAgeMs = 30000) {
-    const cutoff = Date.now() - Math.max(1000, Number(maxAgeMs) || 30000);
+  function listActivePaneSessions(maxAgeMs = 30000, nowMs = Date.now()) {
+    const cutoff = Number(nowMs) - Math.max(1000, Number(maxAgeMs) || 30000);
     return db
-      .prepare('SELECT pane_id, session_key, last_seen_at FROM pane_sessions WHERE last_seen_at >= ?')
+      .prepare(
+        'SELECT pane_id, session_key, project_id, receive_wakeup, last_seen_at FROM pane_sessions WHERE last_seen_at >= ?'
+      )
       .all(cutoff);
+  }
+
+  function getLiveOwnerRowForProject(projectId, cutoff) {
+    return (
+      db
+        .prepare(`
+          SELECT o.pane_id
+          FROM pane_wakeup_owners o
+          JOIN pane_sessions s ON s.pane_id = o.pane_id
+          WHERE o.project_id = ?
+            AND s.project_id = o.project_id
+            AND s.receive_wakeup = 1
+            AND s.last_seen_at >= ?
+          LIMIT 1
+        `)
+        .get(projectId, cutoff) || null
+    );
+  }
+
+  function configurePaneScope({
+    paneId,
+    projectId = '',
+    sessionKey = '',
+    receiveWakeup,
+    claimIfUnowned = false,
+    forceTakeover = false,
+    maxAgeMs = PANE_OWNER_TTL_MS,
+    nowMs = Date.now(),
+  } = {}) {
+    const pane = String(paneId || '').trim();
+    const pid = String(projectId || '').trim();
+    const sk = String(sessionKey || '').trim();
+    const now = Number(nowMs);
+    const cutoff = now - Math.max(1000, Number(maxAgeMs) || PANE_OWNER_TTL_MS);
+    if (!pane) {
+      return { owned: false, ownerPaneId: null, conflict: false, projectId: '' };
+    }
+
+    const upsertPaneStmt = db.prepare(`
+      INSERT INTO pane_sessions (pane_id, session_key, project_id, receive_wakeup, last_seen_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(pane_id) DO UPDATE SET
+        session_key = COALESCE(NULLIF(excluded.session_key, ''), pane_sessions.session_key),
+        project_id = excluded.project_id,
+        receive_wakeup = excluded.receive_wakeup,
+        last_seen_at = excluded.last_seen_at
+    `);
+    const upsertOwnerStmt = db.prepare(`
+      INSERT INTO pane_wakeup_owners (project_id, pane_id, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(project_id) DO UPDATE SET
+        pane_id = excluded.pane_id,
+        updated_at = excluded.updated_at
+    `);
+
+    let ownerChanged = false;
+    let result = { owned: false, ownerPaneId: null, conflict: false, projectId: pid };
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!pid) {
+        const del = db.prepare('DELETE FROM pane_wakeup_owners WHERE pane_id = ?').run(pane);
+        if (Number(del.changes || 0) > 0) ownerChanged = true;
+        upsertPaneStmt.run(pane, sk, '', 0, now);
+        result = { owned: false, ownerPaneId: null, conflict: false, projectId: '' };
+      } else if (receiveWakeup === false) {
+        const del = db.prepare('DELETE FROM pane_wakeup_owners WHERE pane_id = ?').run(pane);
+        if (Number(del.changes || 0) > 0) ownerChanged = true;
+        upsertPaneStmt.run(pane, sk, pid, 0, now);
+        const live = getLiveOwnerRowForProject(pid, cutoff);
+        result = {
+          owned: false,
+          ownerPaneId: live?.pane_id || null,
+          conflict: false,
+          projectId: pid,
+        };
+      } else if (forceTakeover || receiveWakeup === true) {
+        const delOther = db
+          .prepare('DELETE FROM pane_wakeup_owners WHERE pane_id = ? AND project_id != ?')
+          .run(pane, pid);
+        if (Number(delOther.changes || 0) > 0) ownerChanged = true;
+        const prevOwner = db
+          .prepare('SELECT pane_id FROM pane_wakeup_owners WHERE project_id = ?')
+          .get(pid);
+        if (!prevOwner || prevOwner.pane_id !== pane) ownerChanged = true;
+        db.prepare(
+          'UPDATE pane_sessions SET receive_wakeup = 0 WHERE project_id = ? AND pane_id != ? AND receive_wakeup = 1'
+        ).run(pid, pane);
+        upsertPaneStmt.run(pane, sk, pid, 1, now);
+        upsertOwnerStmt.run(pid, pane, now);
+        result = { owned: true, ownerPaneId: pane, conflict: false, projectId: pid };
+      } else if (claimIfUnowned) {
+        const delOther = db
+          .prepare('DELETE FROM pane_wakeup_owners WHERE pane_id = ? AND project_id != ?')
+          .run(pane, pid);
+        if (Number(delOther.changes || 0) > 0) ownerChanged = true;
+        const live = getLiveOwnerRowForProject(pid, cutoff);
+        if (!live || live.pane_id === pane) {
+          const prevOwner = db
+            .prepare('SELECT pane_id FROM pane_wakeup_owners WHERE project_id = ?')
+            .get(pid);
+          if (!prevOwner || prevOwner.pane_id !== pane) ownerChanged = true;
+          db.prepare(
+            'UPDATE pane_sessions SET receive_wakeup = 0 WHERE project_id = ? AND pane_id != ? AND receive_wakeup = 1'
+          ).run(pid, pane);
+          upsertPaneStmt.run(pane, sk, pid, 1, now);
+          upsertOwnerStmt.run(pid, pane, now);
+          result = { owned: true, ownerPaneId: pane, conflict: false, projectId: pid };
+        } else {
+          upsertPaneStmt.run(pane, sk, pid, 0, now);
+          result = { owned: false, ownerPaneId: live.pane_id, conflict: true, projectId: pid };
+        }
+      } else {
+        const delOther = db
+          .prepare('DELETE FROM pane_wakeup_owners WHERE pane_id = ? AND project_id != ?')
+          .run(pane, pid);
+        if (Number(delOther.changes || 0) > 0) ownerChanged = true;
+        const live = getLiveOwnerRowForProject(pid, cutoff);
+        const keepOwned = live?.pane_id === pane;
+        upsertPaneStmt.run(pane, sk, pid, keepOwned ? 1 : 0, now);
+        if (keepOwned) {
+          upsertOwnerStmt.run(pid, pane, now);
+        }
+        result = {
+          owned: keepOwned,
+          ownerPaneId: live?.pane_id || null,
+          conflict: Boolean(live && !keepOwned),
+          projectId: pid,
+        };
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    if (ownerChanged) {
+      bumpSyncSeq();
+    }
+    return result;
+  }
+
+  function getPaneWakeupOwners({ maxAgeMs = PANE_OWNER_TTL_MS, nowMs = Date.now() } = {}) {
+    const cutoff = Number(nowMs) - Math.max(1000, Number(maxAgeMs) || PANE_OWNER_TTL_MS);
+    const rows = db
+      .prepare(`
+        SELECT o.project_id, o.pane_id, o.updated_at, s.session_key, s.last_seen_at
+        FROM pane_wakeup_owners o
+        JOIN pane_sessions s ON s.pane_id = o.pane_id
+        WHERE s.project_id = o.project_id
+          AND s.receive_wakeup = 1
+          AND s.last_seen_at >= ?
+      `)
+      .all(cutoff);
+    const out = {};
+    for (const r of rows) {
+      out[String(r.project_id)] = {
+        projectId: String(r.project_id),
+        paneId: String(r.pane_id),
+        sessionKey: String(r.session_key || ''),
+        lastSeenAt: Number(r.last_seen_at || 0),
+        updatedAt: Number(r.updated_at || 0),
+      };
+    }
+    return out;
+  }
+
+  function hasLivePaneWakeupOwner(projectId, { maxAgeMs = PANE_OWNER_TTL_MS, nowMs = Date.now() } = {}) {
+    const pid = String(projectId || '').trim();
+    if (!pid) return false;
+    const cutoff = Number(nowMs) - Math.max(1000, Number(maxAgeMs) || PANE_OWNER_TTL_MS);
+    return Boolean(getLiveOwnerRowForProject(pid, cutoff)?.pane_id);
   }
 
   function getEtagEntry(cacheKey) {
@@ -1164,6 +1497,8 @@ function wrapDb(db) {
       db.prepare('DELETE FROM label_states WHERE project_id = ?').run(pid);
       db.prepare('DELETE FROM workflow_states WHERE project_id = ?').run(pid);
       db.prepare('DELETE FROM wakeup_log WHERE project_id = ?').run(pid);
+      db.prepare('DELETE FROM pane_wakeup_owners WHERE project_id = ?').run(pid);
+      db.prepare("UPDATE pane_sessions SET project_id = '', receive_wakeup = 0 WHERE project_id = ?").run(pid);
       db.prepare('DELETE FROM kv_state WHERE key LIKE ?').run(`%:${pid}`);
       db.exec('COMMIT');
     } catch (err) {
@@ -1193,6 +1528,7 @@ function wrapDb(db) {
       db.prepare("DELETE FROM label_states WHERE project_id LIKE 'demo-%'").run();
       db.prepare("DELETE FROM workflow_states WHERE project_id LIKE 'demo-%'").run();
       db.prepare("DELETE FROM wakeup_log WHERE project_id LIKE 'demo-%'").run();
+      db.prepare("DELETE FROM pane_wakeup_owners WHERE project_id LIKE 'demo-%'").run();
       const active = getActiveView();
       if (active?.projectId?.startsWith('demo-') || demoKeys.includes(active?.sessionKey)) {
         setKvStmt.run(
@@ -1242,6 +1578,7 @@ function wrapDb(db) {
     getWakeupLogByEventKey,
     reclaimStalePaneWakeups,
     listPendingPaneWakeups,
+    countPendingPaneWakeupsByProject,
     listDueWakeups,
     claimPendingPaneWakeup,
     listWakeupLogs,
@@ -1251,6 +1588,9 @@ function wrapDb(db) {
     clearWakeupLogs,
     touchPaneSession,
     listActivePaneSessions,
+    configurePaneScope,
+    getPaneWakeupOwners,
+    hasLivePaneWakeupOwner,
     getEtagEntry,
     setEtagEntry,
     deleteProjectData,

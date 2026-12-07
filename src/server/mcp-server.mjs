@@ -16,7 +16,7 @@ import {
   saveConfig,
   upsertProjectConfig,
 } from '../shared/config.mjs';
-import { closeDb, getDb } from '../shared/db.mjs';
+import { closeDb, getDb, PANE_OWNER_TTL_MS } from '../shared/db.mjs';
 import { ensureDemoData, getDemoProjects, injectDemoWakeupEvent } from '../shared/demo-seed.mjs';
 import { dispatchWakeupEvent, scheduleFailedWakeupRetry } from '../shared/dispatcher.mjs';
 import {
@@ -221,7 +221,7 @@ function formatSessionTranscript(session, timeline = []) {
   return lines.join('\n');
 }
 
-function buildUiState(db, cfg, { paneId = null, extra = null } = {}) {
+function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null } = {}) {
   if (cfg.demoMode && !cfg.demoCleared && cfg.projects.length === 0) {
     ensureDemoData(db);
   }
@@ -238,8 +238,11 @@ function buildUiState(db, cfg, { paneId = null, extra = null } = {}) {
       : { projectId: projects[0]?.id || null, sessionKey: null, updatedAt: Date.now() };
   }
 
-  if (paneId) {
-    db.touchPaneSession(paneId, activeView.sessionKey || '');
+  const cleanPane = String(paneId || '').trim();
+  const lockedPid = String(projectId || '').trim();
+
+  if (cleanPane) {
+    db.touchPaneSession(cleanPane, activeView.sessionKey || '');
   }
 
   const activeSession = activeView.sessionKey ? db.getSession(activeView.sessionKey) : null;
@@ -275,7 +278,17 @@ function buildUiState(db, cfg, { paneId = null, extra = null } = {}) {
     ghAuth: db.getKv('gh_auth_cache', null),
     agentApi: getAgentApiResolution(),
     wakeupLogs: db.listWakeupLogs(30),
-    pendingPaneWakeups: db.listPendingPaneWakeups(10),
+    paneWakeupOwners: db.getPaneWakeupOwners({ maxAgeMs: PANE_OWNER_TTL_MS }),
+    pendingPaneCounts: db.countPendingPaneWakeupsByProject(),
+    pendingPaneWakeups:
+      cleanPane && lockedPid
+        ? db.listPendingPaneWakeups(10, {
+            projectId: lockedPid,
+            paneId: cleanPane,
+            requireOwner: true,
+            ownerMaxAgeMs: PANE_OWNER_TTL_MS,
+          })
+        : [],
     seq: db.getSyncSeq(),
   };
 }
@@ -1123,6 +1136,7 @@ server.registerTool(
     description: 'Internal UI bootstrap payload.',
     inputSchema: {
       paneId: z.string().optional(),
+      projectId: z.string().optional(),
       refreshAuth: z.boolean().optional(),
       workspacePath: z.string().optional(),
     },
@@ -1141,7 +1155,11 @@ server.registerTool(
     if (args.refreshAuth) {
       await resolveGhAuthCached(db, { force: true }).catch(() => {});
     }
-    const state = buildUiState(db, cfg, { paneId: args.paneId || null, extra });
+    const state = buildUiState(db, cfg, {
+      paneId: args.paneId || null,
+      projectId: args.projectId || null,
+      extra,
+    });
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: state,
@@ -1150,13 +1168,74 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_set_pane_scope',
+  {
+    title: 'App Set Pane Repo Scope & Exclusive Wakeup Ownership',
+    description:
+      'Internal UI binding that locks a pane to at most one real repository and manages exclusive active-pane wakeup ownership.',
+    inputSchema: {
+      paneId: z.string().min(1),
+      projectId: z.string().optional(),
+      sessionKey: z.string().optional(),
+      receiveWakeup: z.boolean().optional(),
+      claimIfUnowned: z.boolean().optional(),
+      forceTakeover: z.boolean().optional(),
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  async (args = {}) => {
+    const db = getDb();
+    const cfg = loadConfig();
+    const rawPid = String(args.projectId || '').trim();
+    const realProjects = Array.isArray(cfg.projects) ? cfg.projects : [];
+    const validReal = rawPid ? realProjects.some((p) => p.id === rawPid) : true;
+    const targetPid = validReal ? rawPid : '';
+
+    const paneScope = db.configurePaneScope({
+      paneId: args.paneId,
+      projectId: targetPid,
+      sessionKey: args.sessionKey || '',
+      receiveWakeup: validReal ? args.receiveWakeup : false,
+      claimIfUnowned: validReal ? Boolean(args.claimIfUnowned) : false,
+      forceTakeover: validReal ? Boolean(args.forceTakeover) : false,
+      maxAgeMs: PANE_OWNER_TTL_MS,
+    });
+    if (!validReal) {
+      paneScope.reason = 'unknown_project';
+    }
+
+    const pendingPaneWakeups =
+      paneScope.owned && paneScope.projectId
+        ? db.listPendingPaneWakeups(10, {
+            projectId: paneScope.projectId,
+            paneId: args.paneId,
+            requireOwner: true,
+            ownerMaxAgeMs: PANE_OWNER_TTL_MS,
+          })
+        : [];
+
+    return {
+      content: [{ type: 'text', text: paneScope.owned ? 'owned' : 'standby' }],
+      structuredContent: {
+        paneScope,
+        paneWakeupOwners: db.getPaneWakeupOwners({ maxAgeMs: PANE_OWNER_TTL_MS }),
+        pendingPaneCounts: db.countPendingPaneWakeupsByProject(),
+        pendingPaneWakeups,
+        seq: db.getSyncSeq(),
+      },
+    };
+  }
+);
+
+server.registerTool(
   'app_poll_updates',
   {
     title: 'App Poll Updates',
-    description: 'Internal UI incremental sync & active-pane wakeup check.',
+    description: 'Internal UI incremental sync & repo-locked active-pane wakeup check.',
     inputSchema: {
       lastSeq: z.number().optional(),
       paneId: z.string().optional(),
+      projectId: z.string().optional(),
       sessionKey: z.string().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -1164,14 +1243,26 @@ server.registerTool(
   async (args = {}, extra = {}) => {
     const db = getDb();
     const cfg = loadConfig();
-    if (args.paneId) {
+    const cleanPane = String(args.paneId || '').trim();
+    const lockedPid = String(args.projectId || '').trim();
+    if (cleanPane) {
       const active = db.getActiveView();
-      db.touchPaneSession(args.paneId, args.sessionKey || active?.sessionKey || '');
+      db.touchPaneSession(cleanPane, args.sessionKey || active?.sessionKey || '');
     }
 
     const currentSeq = db.getSyncSeq();
     const sidecar = getSidecarHealth(db);
-    const pendingPaneWakeups = db.listPendingPaneWakeups(10);
+    const paneWakeupOwners = db.getPaneWakeupOwners({ maxAgeMs: PANE_OWNER_TTL_MS });
+    const pendingPaneCounts = db.countPendingPaneWakeupsByProject();
+    const pendingPaneWakeups =
+      cleanPane && lockedPid
+        ? db.listPendingPaneWakeups(10, {
+            projectId: lockedPid,
+            paneId: cleanPane,
+            requireOwner: true,
+            ownerMaxAgeMs: PANE_OWNER_TTL_MS,
+          })
+        : [];
     const changed = args.lastSeq === undefined || Number(args.lastSeq) !== currentSeq;
 
     if (!changed) {
@@ -1183,12 +1274,18 @@ server.registerTool(
           serverVersion: SERVER_BOOT_VERSION,
           seq: currentSeq,
           sidecar,
+          paneWakeupOwners,
+          pendingPaneCounts,
           pendingPaneWakeups,
         },
       };
     }
 
-    const state = buildUiState(db, cfg, { paneId: args.paneId || null, extra });
+    const state = buildUiState(db, cfg, {
+      paneId: cleanPane || null,
+      projectId: lockedPid || null,
+      extra,
+    });
     return {
       content: [{ type: 'text', text: 'updated' }],
       structuredContent: {
@@ -1821,19 +1918,34 @@ server.registerTool(
   'app_claim_pane_wakeup',
   {
     title: 'App Claim Pane Wakeup',
-    description: 'Internal atomic claim for active-pane wakeup delivery.',
+    description: 'Internal atomic claim for repo-locked active-pane wakeup delivery.',
     inputSchema: {
       eventKey: z.string(),
       paneId: z.string(),
+      projectId: z.string().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   },
-  async (args) => {
+  async (args = {}) => {
     const db = getDb();
-    const claimed = db.claimPendingPaneWakeup(args.eventKey, args.paneId);
+    const lockedPid = String(args.projectId || '').trim();
+    if (!lockedPid) {
+      return {
+        content: [{ type: 'text', text: 'missing_project_lock' }],
+        structuredContent: { claimed: false, reason: 'missing_project_lock' },
+      };
+    }
+    const claimed = db.claimPendingPaneWakeup(args.eventKey, args.paneId, {
+      projectId: lockedPid,
+      requireOwner: true,
+      ownerMaxAgeMs: PANE_OWNER_TTL_MS,
+    });
     return {
-      content: [{ type: 'text', text: claimed ? 'claimed' : 'already_claimed' }],
-      structuredContent: { claimed },
+      content: [{ type: 'text', text: claimed ? 'claimed' : 'not_owner_or_already_claimed' }],
+      structuredContent: {
+        claimed,
+        reason: claimed ? 'claimed' : 'not_owner_or_already_claimed',
+      },
     };
   }
 );
@@ -1847,10 +1959,12 @@ server.registerTool(
       eventKey: z.string(),
       status: z.enum(['sent', 'failed']),
       detail: z.string().optional(),
+      paneId: z.string().optional(),
+      projectId: z.string().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   },
-  async (args) => {
+  async (args = {}, extra = {}) => {
     const db = getDb();
     const cfg = loadConfig();
     if (args.status === 'failed') {
@@ -1865,7 +1979,11 @@ server.registerTool(
     }
     return {
       content: [{ type: 'text', text: 'ok' }],
-      structuredContent: buildUiState(db, cfg),
+      structuredContent: buildUiState(db, cfg, {
+        paneId: args.paneId || null,
+        projectId: args.projectId || null,
+        extra,
+      }),
     };
   }
 );

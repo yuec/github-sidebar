@@ -186,12 +186,29 @@ export interface GlobalConfig {
 
 export interface PendingPaneWakeup {
   event_key: string;
+  project_id: string;
   session_key: string;
   repo: string;
   number: number;
   kind: string;
   matched_rule: string;
   prompt_preview?: string;
+}
+
+export interface PaneWakeupOwner {
+  projectId: string;
+  paneId: string;
+  sessionKey?: string;
+  lastSeenAt: number;
+  updatedAt: number;
+}
+
+export interface PaneScopeResult {
+  owned: boolean;
+  ownerPaneId: string | null;
+  conflict: boolean;
+  projectId: string;
+  reason?: string;
 }
 
 export interface UiPayload {
@@ -213,7 +230,10 @@ export interface UiPayload {
   ghAuth?: GhAuthInfo | null;
   agentApi?: AgentApiInfo;
   wakeupLogs?: WakeupLogEntry[];
+  paneWakeupOwners?: Record<string, PaneWakeupOwner>;
+  pendingPaneCounts?: Record<string, number>;
   pendingPaneWakeups?: PendingPaneWakeup[];
+  paneScope?: PaneScopeResult;
   seq?: number;
   triggerResult?: {
     triggered?: boolean;

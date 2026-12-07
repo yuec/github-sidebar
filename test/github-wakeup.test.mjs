@@ -2491,3 +2491,467 @@ test('Unsupported workspaces (non-GitHub remote, no-remote git, plain non-code f
     fs.rmSync(tmpGithub, { recursive: true, force: true });
   }
 });
+
+test('Strict repo-locked active-pane enforces fail-closed claiming, single-pane exclusivity, stale TTL, offline notify, and MCP scope RPCs', async () => {
+  const tmpData = makeTempDir('gw-strict-pane-');
+  const dbPath = path.join(tmpData, 'github-wakeup.db');
+
+  // 1. Create legacy-schema DB (without project_id / receive_wakeup / pane_wakeup_owners) to verify migration
+  const { DatabaseSync } = await import('node:sqlite');
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE pane_sessions (
+      pane_id TEXT PRIMARY KEY,
+      session_key TEXT DEFAULT '',
+      last_seen_at INTEGER NOT NULL
+    );
+    INSERT INTO pane_sessions (pane_id, session_key, last_seen_at)
+    VALUES ('legacy-pane', 'acme/alpha#1', 1000);
+  `);
+  legacyDb.close();
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase, PANE_OWNER_TTL_MS } = await import('../src/shared/db.mjs');
+  const { upsertProjectConfig, saveConfig } = await import('../src/shared/config.mjs');
+  const { dispatchWakeupEvent } = await import('../src/shared/dispatcher.mjs');
+
+  const projAlpha = {
+    id: 'proj-alpha',
+    repo: 'acme/alpha',
+    alias: 'alpha',
+    agentId: 'dev-bot',
+    routeMode: 'active-pane',
+    enabled: true,
+    wakeupEnabled: true,
+    cooldownSec: 0,
+  };
+  const projBeta = {
+    id: 'proj-beta',
+    repo: 'acme/beta',
+    alias: 'beta',
+    agentId: 'dev-bot',
+    routeMode: 'active-pane',
+    enabled: true,
+    wakeupEnabled: true,
+    cooldownSec: 0,
+  };
+  saveConfig({ demoMode: false, demoCleared: true, wakeupEnabled: true, notifyDesktop: true });
+  upsertProjectConfig(projAlpha);
+  upsertProjectConfig(projBeta);
+
+  const db = openDatabase();
+  let mcpChild = null;
+  try {
+    const psCols = new Set(
+      db.raw
+        .prepare('PRAGMA table_info(pane_sessions)')
+        .all()
+        .map((c) => String(c.name))
+    );
+    assert.ok(psCols.has('project_id'), 'pane_sessions migrated with project_id');
+    assert.ok(psCols.has('receive_wakeup'), 'pane_sessions migrated with receive_wakeup');
+    const ownerTable = db.raw
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pane_wakeup_owners'")
+      .get();
+    assert.ok(ownerTable, 'pane_wakeup_owners table created');
+
+    const sessAlpha = {
+      session_key: 'acme/alpha#1',
+      project_id: 'proj-alpha',
+      repo: 'acme/alpha',
+      number: 1,
+      kind: 'issue',
+      title: 'Alpha issue 1',
+      state: 'open',
+      author_login: 'alice',
+      body: 'Need fix @dev-bot',
+      html_url: 'https://github.com/acme/alpha/issues/1',
+      last_preview: 'Need fix',
+      muted: false,
+      route_mode_override: '',
+    };
+    const sessBeta = {
+      session_key: 'acme/beta#2',
+      project_id: 'proj-beta',
+      repo: 'acme/beta',
+      number: 2,
+      kind: 'pr',
+      title: 'Beta PR 2',
+      state: 'open',
+      author_login: 'bob',
+      body: 'Review @dev-bot',
+      html_url: 'https://github.com/acme/beta/pull/2',
+      last_preview: 'Review',
+      muted: false,
+      route_mode_override: '',
+    };
+    db.upsertSessions([sessAlpha, sessBeta]);
+
+    // 2. Dispatch while no live pane owner -> triggers offline notification & fail-closed list/claim
+    const offlineNotifies = [];
+    const dAlpha = await dispatchWakeupEvent(
+      db,
+      { notifyDesktop: true },
+      {
+        project: projAlpha,
+        session: sessAlpha,
+        action: '提及',
+        matchedRule: 'mention:@dev-bot',
+        eventKey: 'evt-alpha-1',
+        nowMs: 10_000,
+        notifyFn: async (title, body) => {
+          offlineNotifies.push({ title, body });
+          return true;
+        },
+      }
+    );
+    assert.equal(dAlpha.status, 'pending_pane');
+    assert.equal(dAlpha.hasLiveOwner, false);
+    assert.equal(offlineNotifies.length, 1);
+    assert.ok(offlineNotifies[0].title.includes('alpha'));
+    assert.ok(offlineNotifies[0].body.includes('锁定该仓库'));
+    assert.ok(
+      db.getWakeupLogByEventKey('evt-alpha-1').detail.includes('当前无在线接收窗格')
+    );
+
+    await dispatchWakeupEvent(
+      db,
+      { notifyDesktop: false },
+      {
+        project: projBeta,
+        session: sessBeta,
+        action: '提及',
+        matchedRule: 'mention:@dev-bot',
+        eventKey: 'evt-beta-1',
+        nowMs: 10_100,
+      }
+    );
+
+    assert.deepEqual(db.countPendingPaneWakeupsByProject({ nowMs: 10_200 }), {
+      'proj-alpha': 1,
+      'proj-beta': 1,
+    });
+    assert.deepEqual(db.listPendingPaneWakeups(10, { requireOwner: true, nowMs: 10_200 }), []);
+    assert.deepEqual(
+      db.listPendingPaneWakeups(10, {
+        requireOwner: true,
+        projectId: 'proj-alpha',
+        paneId: 'pane-unlocked',
+        nowMs: 10_200,
+      }),
+      []
+    );
+    assert.equal(
+      db.claimPendingPaneWakeup('evt-alpha-1', 'pane-unlocked', { requireOwner: true, nowMs: 10_200 }),
+      false
+    );
+    assert.equal(
+      db.claimPendingPaneWakeup('evt-alpha-1', 'pane-unlocked', {
+        projectId: 'proj-alpha',
+        requireOwner: true,
+        nowMs: 10_200,
+      }),
+      false
+    );
+
+    // 3. Cross-repo locking & heartbeat preservation
+    const lockA = db.configurePaneScope({
+      paneId: 'pane-A',
+      projectId: 'proj-alpha',
+      sessionKey: 'acme/alpha#1',
+      claimIfUnowned: true,
+      nowMs: 11_000,
+    });
+    assert.deepEqual(lockA, {
+      owned: true,
+      ownerPaneId: 'pane-A',
+      conflict: false,
+      projectId: 'proj-alpha',
+    });
+
+    const lockB = db.configurePaneScope({
+      paneId: 'pane-B',
+      projectId: 'proj-beta',
+      sessionKey: 'acme/beta#2',
+      claimIfUnowned: true,
+      nowMs: 11_000,
+    });
+    assert.deepEqual(lockB, {
+      owned: true,
+      ownerPaneId: 'pane-B',
+      conflict: false,
+      projectId: 'proj-beta',
+    });
+
+    // Heartbeat touchPaneSession with 2 args preserves project_id & receive_wakeup
+    db.touchPaneSession('pane-A', 'acme/alpha#1', { nowMs: 12_000 });
+    assert.equal(db.hasLivePaneWakeupOwner('proj-alpha', { nowMs: 12_000 }), true);
+
+    // Dispatching while live owner exists suppresses offline-pane desktop notification
+    const onlineNotifies = [];
+    const dAlpha2 = await dispatchWakeupEvent(
+      db,
+      { notifyDesktop: true },
+      {
+        project: projAlpha,
+        session: sessAlpha,
+        action: '提及',
+        matchedRule: 'mention:@dev-bot',
+        eventKey: 'evt-alpha-2',
+        nowMs: 12_100,
+        notifyFn: async (title, body) => {
+          onlineNotifies.push({ title, body });
+          return true;
+        },
+      }
+    );
+    assert.equal(dAlpha2.hasLiveOwner, true);
+    assert.equal(onlineNotifies.length, 0);
+
+    const listA = db.listPendingPaneWakeups(10, {
+      requireOwner: true,
+      projectId: 'proj-alpha',
+      paneId: 'pane-A',
+      nowMs: 12_200,
+    });
+    assert.deepEqual(
+      listA.map((x) => x.event_key),
+      ['evt-alpha-1', 'evt-alpha-2']
+    );
+
+    // pane-B cannot claim evt-alpha-1 with proj-beta or even forged proj-alpha
+    assert.equal(
+      db.claimPendingPaneWakeup('evt-alpha-1', 'pane-B', {
+        projectId: 'proj-beta',
+        requireOwner: true,
+        nowMs: 12_200,
+      }),
+      false
+    );
+    assert.equal(
+      db.claimPendingPaneWakeup('evt-alpha-1', 'pane-B', {
+        projectId: 'proj-alpha',
+        requireOwner: true,
+        nowMs: 12_200,
+      }),
+      false
+    );
+    assert.equal(
+      db.claimPendingPaneWakeup('evt-alpha-1', 'pane-A', {
+        projectId: 'proj-alpha',
+        requireOwner: true,
+        nowMs: 12_200,
+      }),
+      true
+    );
+
+    // 4. Same-repo conflict & explicit takeover (and single-pane-single-repo release)
+    const conflictB = db.configurePaneScope({
+      paneId: 'pane-B',
+      projectId: 'proj-alpha',
+      claimIfUnowned: true,
+      nowMs: 13_000,
+    });
+    assert.deepEqual(conflictB, {
+      owned: false,
+      ownerPaneId: 'pane-A',
+      conflict: true,
+      projectId: 'proj-alpha',
+    });
+    assert.equal(
+      db.hasLivePaneWakeupOwner('proj-beta', { nowMs: 13_000 }),
+      false,
+      'Switching pane-B off proj-beta releases proj-beta ownership'
+    );
+    assert.deepEqual(
+      db.listPendingPaneWakeups(10, {
+        requireOwner: true,
+        projectId: 'proj-alpha',
+        paneId: 'pane-B',
+        nowMs: 13_000,
+      }),
+      []
+    );
+    assert.equal(
+      db.claimPendingPaneWakeup('evt-alpha-2', 'pane-B', {
+        projectId: 'proj-alpha',
+        requireOwner: true,
+        nowMs: 13_000,
+      }),
+      false
+    );
+
+    const takeoverB = db.configurePaneScope({
+      paneId: 'pane-B',
+      projectId: 'proj-alpha',
+      forceTakeover: true,
+      nowMs: 14_000,
+    });
+    assert.deepEqual(takeoverB, {
+      owned: true,
+      ownerPaneId: 'pane-B',
+      conflict: false,
+      projectId: 'proj-alpha',
+    });
+    assert.deepEqual(
+      db.listPendingPaneWakeups(10, {
+        requireOwner: true,
+        projectId: 'proj-alpha',
+        paneId: 'pane-A',
+        nowMs: 14_000,
+      }),
+      []
+    );
+    assert.equal(
+      db.claimPendingPaneWakeup('evt-alpha-2', 'pane-A', {
+        projectId: 'proj-alpha',
+        requireOwner: true,
+        nowMs: 14_000,
+      }),
+      false
+    );
+    assert.deepEqual(
+      db
+        .listPendingPaneWakeups(10, {
+          requireOwner: true,
+          projectId: 'proj-alpha',
+          paneId: 'pane-B',
+          nowMs: 14_000,
+        })
+        .map((x) => x.event_key),
+      ['evt-alpha-2']
+    );
+
+    // 5. Stale owner expiry beyond PANE_OWNER_TTL_MS
+    const afterTtl = 14_000 + PANE_OWNER_TTL_MS + 1000;
+    assert.equal(db.hasLivePaneWakeupOwner('proj-alpha', { nowMs: afterTtl }), false);
+    assert.equal(db.getPaneWakeupOwners({ nowMs: afterTtl })['proj-alpha'], undefined);
+    assert.equal(
+      db.claimPendingPaneWakeup('evt-alpha-2', 'pane-B', {
+        projectId: 'proj-alpha',
+        requireOwner: true,
+        nowMs: afterTtl,
+      }),
+      false
+    );
+    const reclaimA = db.configurePaneScope({
+      paneId: 'pane-A',
+      projectId: 'proj-alpha',
+      claimIfUnowned: true,
+      nowMs: afterTtl,
+    });
+    assert.equal(reclaimA.owned, true);
+
+    // 6. Pause via receiveWakeup: false & deleteProjectData cleanup
+    const pausedA = db.configurePaneScope({
+      paneId: 'pane-A',
+      projectId: 'proj-alpha',
+      receiveWakeup: false,
+      nowMs: afterTtl + 100,
+    });
+    assert.deepEqual(pausedA, {
+      owned: false,
+      ownerPaneId: null,
+      conflict: false,
+      projectId: 'proj-alpha',
+    });
+    db.configurePaneScope({
+      paneId: 'pane-C',
+      projectId: 'proj-beta',
+      claimIfUnowned: true,
+      nowMs: afterTtl + 200,
+    });
+    assert.equal(db.hasLivePaneWakeupOwner('proj-beta', { nowMs: afterTtl + 200 }), true);
+    db.deleteProjectData('proj-beta');
+    assert.equal(db.hasLivePaneWakeupOwner('proj-beta', { nowMs: afterTtl + 200 }), false);
+
+    // 7. End-to-end MCP stdio enforcement (app_poll_updates / app_set_pane_scope / app_claim_pane_wakeup)
+    const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+    mcpChild = spawn(process.execPath, [serverPath], {
+      env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const rpc = createJsonRpcClient(mcpChild);
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: 'gw-strict-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const unpinnedPoll = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'mcp-pane-1', lastSeq: 0 },
+    });
+    assert.deepEqual(unpinnedPoll.structuredContent.pendingPaneWakeups, []);
+
+    const missingLockClaim = await rpc.request('tools/call', {
+      name: 'app_claim_pane_wakeup',
+      arguments: { eventKey: 'evt-alpha-2', paneId: 'mcp-pane-1' },
+    });
+    assert.equal(missingLockClaim.structuredContent.claimed, false);
+    assert.equal(missingLockClaim.structuredContent.reason, 'missing_project_lock');
+
+    const scopeRes = await rpc.request('tools/call', {
+      name: 'app_set_pane_scope',
+      arguments: { paneId: 'mcp-pane-1', projectId: 'proj-alpha', forceTakeover: true },
+    });
+    assert.equal(scopeRes.structuredContent.paneScope.owned, true);
+    assert.ok(
+      scopeRes.structuredContent.pendingPaneWakeups.some((w) => w.event_key === 'evt-alpha-2')
+    );
+
+    const standbyRes = await rpc.request('tools/call', {
+      name: 'app_set_pane_scope',
+      arguments: { paneId: 'mcp-pane-2', projectId: 'proj-alpha', claimIfUnowned: true },
+    });
+    assert.equal(standbyRes.structuredContent.paneScope.owned, false);
+    assert.equal(standbyRes.structuredContent.paneScope.conflict, true);
+    assert.deepEqual(standbyRes.structuredContent.pendingPaneWakeups, []);
+
+    const claimByStandby = await rpc.request('tools/call', {
+      name: 'app_claim_pane_wakeup',
+      arguments: { eventKey: 'evt-alpha-2', paneId: 'mcp-pane-2', projectId: 'proj-alpha' },
+    });
+    assert.equal(claimByStandby.structuredContent.claimed, false);
+
+    const claimByOwner = await rpc.request('tools/call', {
+      name: 'app_claim_pane_wakeup',
+      arguments: { eventKey: 'evt-alpha-2', paneId: 'mcp-pane-1', projectId: 'proj-alpha' },
+    });
+    assert.equal(claimByOwner.structuredContent.claimed, true);
+
+    // 8. UI source & dist checks
+    const sidebarSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'session-sidebar.tsx'),
+      'utf8'
+    );
+    const sheetSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'settings-sheet.tsx'),
+      'utf8'
+    );
+    const mcpSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs'),
+      'utf8'
+    );
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+    assert.ok(sidebarSrc.includes('本窗格接收唤醒'));
+    assert.ok(sidebarSrc.includes('切到此窗格'));
+    assert.ok(sheetSrc.includes('严格锁仓模式'));
+    assert.ok(mcpSrc.includes("'app_set_pane_scope'"));
+    assert.ok(mcpSrc.includes('requireOwner: true'));
+    assert.ok(distHtml.includes('gw-pane-lock-bar'));
+    assert.ok(!distHtml.includes('\u00b7'));
+  } finally {
+    if (mcpChild && !mcpChild.killed) {
+      mcpChild.kill('SIGTERM');
+    }
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

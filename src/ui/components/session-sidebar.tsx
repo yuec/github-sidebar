@@ -31,7 +31,7 @@ import {
 } from '@/components/ui/select';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { formatShortRelativeTime } from '@/lib/time';
-import type { ProjectConfig, SessionItem } from '@/lib/types';
+import type { PaneWakeupOwner, ProjectConfig, SessionItem } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
 function SessionKindIcon({ session }: { session: SessionItem }) {
@@ -64,6 +64,14 @@ export interface SessionSidebarProps {
   onSearchChange: (q: string) => void;
   repoScope: string;
   onRepoScopeChange: (scope: string) => void;
+  paneId?: string;
+  isConversationPane?: boolean;
+  isDemoActive?: boolean;
+  wakeupEnabled?: boolean;
+  effectiveLockedProjectId?: string;
+  paneWakeupOwners?: Record<string, PaneWakeupOwner>;
+  pendingPaneCounts?: Record<string, number>;
+  onTogglePaneReceive?: (projectId: string, enable: boolean) => void;
   unsupportedNotice?: {
     title: string;
     detail: string;
@@ -98,6 +106,14 @@ export function SessionSidebar({
   onSearchChange,
   repoScope,
   onRepoScopeChange,
+  paneId = '',
+  isConversationPane = false,
+  isDemoActive = false,
+  wakeupEnabled = false,
+  effectiveLockedProjectId = '',
+  paneWakeupOwners = {},
+  pendingPaneCounts = {},
+  onTogglePaneReceive,
   unsupportedNotice = null,
   filterChip,
   onFilterChipChange,
@@ -120,11 +136,23 @@ export function SessionSidebar({
 
   const hasCurrent = projects.some((p) => p.isCurrentWorkspace);
   const currentProject = projects.find((p) => p.isCurrentWorkspace);
-  const showScope = projects.length > 1 || Boolean(unsupportedNotice && projects.length > 0);
+  const showScope =
+    projects.length > 0 &&
+    (isConversationPane || projects.length > 1 || Boolean(unsupportedNotice));
   const effectiveScope =
     repoScope === 'auto' || repoScope === 'all' || projects.some((p) => p.id === repoScope)
       ? repoScope
       : 'auto';
+  const activeOwner = effectiveLockedProjectId
+    ? paneWakeupOwners[effectiveLockedProjectId]
+    : undefined;
+  const isThisPaneOwner = Boolean(
+    effectiveLockedProjectId && paneId && activeOwner?.paneId === paneId
+  );
+  const viewedPendingCount = effectiveLockedProjectId
+    ? Number(pendingPaneCounts[effectiveLockedProjectId] || 0)
+    : 0;
+  const lockQuickTarget = currentProject || (projects.length === 1 ? projects[0] : null);
 
   const scopedIds = React.useMemo(() => new Set(scopedProjects.map((p) => p.id)), [scopedProjects]);
   const scopedSessions = React.useMemo(
@@ -210,6 +238,113 @@ export function SessionSidebar({
               <SelectItem value="all">全部仓库 ({projects.length})</SelectItem>
             </SelectContent>
           </Select>
+        )}
+
+        {isConversationPane && !isDemoActive && projects.length > 0 && !unsupportedNotice && (
+          <div className="gw-pane-lock-bar flex items-center justify-between gap-1.5 rounded-md border border-sidebar-border/80 bg-background/80 px-2 py-1 text-[11px]">
+            {effectiveLockedProjectId ? (
+              isThisPaneOwner ? (
+                <>
+                  <span className="flex min-w-0 items-center gap-1.5 truncate font-medium text-foreground">
+                    <span
+                      className={cn(
+                        'h-1.5 w-1.5 shrink-0 rounded-full',
+                        wakeupEnabled ? 'bg-emerald-500' : 'bg-zinc-400'
+                      )}
+                    />
+                    <span className="truncate">
+                      {wakeupEnabled ? '本窗格接收唤醒' : '已锁仓 (总开关关)'}
+                    </span>
+                  </span>
+                  {onTogglePaneReceive && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      className="h-5 shrink-0 px-1.5 text-[10.5px]"
+                      onClick={() => onTogglePaneReceive(effectiveLockedProjectId, false)}
+                    >
+                      暂停
+                    </Button>
+                  )}
+                </>
+              ) : activeOwner ? (
+                <>
+                  <span
+                    className="flex min-w-0 items-center gap-1.5 truncate text-amber-800 dark:text-amber-300"
+                    title={`当前由窗格 ${activeOwner.paneId} 接收该仓库唤醒`}
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                    <span className="truncate">
+                      其他窗格接收中 ({activeOwner.paneId.slice(0, 6)})
+                    </span>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {viewedPendingCount > 0 && (
+                      <Badge variant="warning" className="h-4 px-1 text-[10px]">
+                        待投 {viewedPendingCount}
+                      </Badge>
+                    )}
+                    {onTogglePaneReceive && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        className="h-5 shrink-0 px-1.5 text-[10.5px]"
+                        onClick={() => onTogglePaneReceive(effectiveLockedProjectId, true)}
+                      >
+                        切到此窗格
+                      </Button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <span className="flex min-w-0 items-center gap-1.5 truncate text-muted-foreground">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400" />
+                    <span className="truncate">已锁仓 (仅浏览)</span>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {viewedPendingCount > 0 && (
+                      <Badge variant="warning" className="h-4 px-1 text-[10px]">
+                        待投 {viewedPendingCount}
+                      </Badge>
+                    )}
+                    {onTogglePaneReceive && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-5 shrink-0 px-1.5 text-[10.5px]"
+                        onClick={() => onTogglePaneReceive(effectiveLockedProjectId, true)}
+                      >
+                        开启接收
+                      </Button>
+                    )}
+                  </div>
+                </>
+              )
+            ) : effectiveScope === 'all' ? (
+              <span className="flex min-w-0 items-center gap-1.5 truncate text-muted-foreground">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400" />
+                <span className="truncate">全部模式仅浏览，锁单仓可唤醒</span>
+              </span>
+            ) : (
+              <>
+                <span className="flex min-w-0 items-center gap-1.5 truncate text-muted-foreground">
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400" />
+                  <span className="truncate">未锁仓 (仅浏览)</span>
+                </span>
+                {lockQuickTarget && (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="h-5 shrink-0 px-1.5 text-[10.5px]"
+                    onClick={() => onRepoScopeChange(lockQuickTarget.id)}
+                  >
+                    锁定
+                  </Button>
+                )}
+              </>
+            )}
+          </div>
         )}
 
         {/* Single-row Filter Bar */}
