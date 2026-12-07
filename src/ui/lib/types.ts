@@ -158,6 +158,7 @@ export interface WorkspaceContext {
   workspacePaths: string[];
   detectedRepos: Array<{ repo: string; rootDir: string; alias: string }>;
   projectIds: string[];
+  lastUserInputSig?: string;
   updatedAt: number;
 }
 
@@ -191,6 +192,7 @@ export interface UiPayload {
   serverVersion?: string;
   config?: GlobalConfig;
   activeWorkspace?: WorkspaceContext | null;
+  workspaceSource?: 'conversation' | 'global_active' | string;
   lastDetectedWorkspace?: WorkspaceContext | null;
   hasLegacyWakeAgents?: boolean;
   legacyWakeAgentIds?: string[];

@@ -2087,9 +2087,14 @@ test('Workspace preservation, hook empty-path safety, serverVersion, wakeupEnabl
       'persist-org/persist-app'
     );
     assert.equal(
-      fallbackScan.structuredContent.activeWorkspace?.detectedRepos?.[0]?.repo,
+      fallbackScan.structuredContent.lastDetectedWorkspace?.detectedRepos?.[0]?.repo,
       'persist-org/persist-app'
     );
+    assert.equal(
+      fallbackScan.structuredContent.activeWorkspace?.conversationId,
+      'conv-noworkspace-2'
+    );
+    assert.equal(fallbackScan.structuredContent.workspaceSource, 'global_active');
     assert.deepEqual(rpc.nonJsonStdout, [], 'MCP server must not pollute stdout');
   } finally {
     if (db) db.close();
@@ -2256,5 +2261,161 @@ test('Transient gh auth errors retry once, avoid false keyring message, use diff
     db.close();
     delete process.env.GITHUB_WAKEUP_DATA_DIR;
     fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Background hook anti-hijack guard blocks subagents and unchanged PreInvocation while allowing new foreground prompts', async () => {
+  const tmpData = makeTempDir('gw-hijack-data-');
+  const tmpFgRepo = makeTempDir('gw-hijack-fg-');
+  const tmpBgRepo = makeTempDir('gw-hijack-bg-');
+  execFileSync('git', ['init'], { cwd: tmpFgRepo, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/fg-org/repo-fg.git'], {
+    cwd: tmpFgRepo,
+    stdio: 'ignore',
+  });
+  execFileSync('git', ['init'], { cwd: tmpBgRepo, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/bg-org/repo-bg.git'], {
+    cwd: tmpBgRepo,
+    stdio: 'ignore',
+  });
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { loadConfig } = await import('../src/shared/config.mjs');
+  const { shouldPromoteWorkspaceActive } = await import('../src/shared/workspace.mjs');
+
+  const prevFg = { conversationId: 'conv-fg' };
+  const cachedBg = { conversationId: 'conv-bg', lastUserInputSig: '定时巡检' };
+
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-sub', parentConversationId: 'conv-fg', hookEventName: 'SessionStart', lastUserInput: '子代理任务' },
+      null,
+      prevFg
+    ),
+    false
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-sub', isSubagent: true, hookEventName: 'SessionStart', lastUserInput: '子代理任务' },
+      null,
+      prevFg
+    ),
+    false
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-bg', hookEventName: 'PreInvocation', lastUserInput: '定时巡检' },
+      cachedBg,
+      prevFg
+    ),
+    false
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-bg', hookEventName: 'PreInvocation', lastUserInput: '[GitHub Wakeup] acme/app#1' },
+      cachedBg,
+      prevFg
+    ),
+    false
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-fg2', hookEventName: 'SessionStart', lastUserInput: '打开新项目' },
+      null,
+      prevFg
+    ),
+    true
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-bg', hookEventName: 'PreInvocation', lastUserInput: '用户新发的消息' },
+      cachedBg,
+      prevFg
+    ),
+    true
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-fg', hookEventName: 'PreInvocation', lastUserInput: '重复也算同会话' },
+      cachedBg,
+      prevFg
+    ),
+    true
+  );
+
+  const runHook = (payload) =>
+    new Promise((resolve, reject) => {
+      const hookProc = spawn(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'workspace-hook.mjs')], {
+        env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      hookProc.stderr.setEncoding('utf8');
+      hookProc.stderr.on('data', (d) => {
+        stderr += d;
+      });
+      hookProc.on('error', reject);
+      hookProc.on('exit', (code) => resolve({ code, stderr }));
+      hookProc.stdin.end(JSON.stringify(payload));
+    });
+
+  let db = null;
+  try {
+    // 1. Background conv-bg runs PreInvocation once with "定时巡检" -> caches lastUserInputSig
+    const r1 = await runHook({
+      conversationId: 'conv-bg',
+      hookEventName: 'PreInvocation',
+      lastUserInput: '定时巡检',
+      workspacePaths: [tmpBgRepo],
+      cwd: tmpBgRepo,
+    });
+    assert.equal(r1.code, 0, r1.stderr);
+
+    // 2. User switches to foreground conv-fg and sends initial message
+    const r2 = await runHook({
+      conversationId: 'conv-fg',
+      hookEventName: 'SessionStart',
+      lastUserInput: '打开新项目',
+      workspacePaths: [tmpFgRepo],
+      cwd: tmpFgRepo,
+    });
+    assert.equal(r2.code, 0, r2.stderr);
+
+    // 3. Background conv-bg runs repeated PreInvocation with unchanged "定时巡检" -> MUST NOT hijack active_workspace_context
+    const r3 = await runHook({
+      conversationId: 'conv-bg',
+      hookEventName: 'PreInvocation',
+      lastUserInput: '定时巡检',
+      workspacePaths: [tmpBgRepo],
+      cwd: tmpBgRepo,
+    });
+    assert.equal(r3.code, 0, r3.stderr);
+
+    // 4. Subagent SessionStart MUST NOT hijack active_workspace_context
+    const r4 = await runHook({
+      conversationId: 'conv-sub',
+      parentConversationId: 'conv-fg',
+      hookEventName: 'SessionStart',
+      lastUserInput: '子代理执行',
+      workspacePaths: [tmpBgRepo],
+      cwd: tmpBgRepo,
+    });
+    assert.equal(r4.code, 0, r4.stderr);
+
+    db = openDatabase();
+    const active = db.getKv('active_workspace_context', null);
+    assert.equal(active?.conversationId, 'conv-fg');
+    assert.equal(active?.detectedRepos?.[0]?.repo, 'fg-org/repo-fg');
+
+    const cfg = loadConfig();
+    assert.ok(cfg.projects.some((p) => p.repo === 'fg-org/repo-fg'));
+    assert.ok(cfg.projects.some((p) => p.repo === 'bg-org/repo-bg'));
+  } finally {
+    if (db) db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpFgRepo, { recursive: true, force: true });
+    fs.rmSync(tmpBgRepo, { recursive: true, force: true });
   }
 });

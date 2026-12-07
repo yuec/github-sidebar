@@ -121,10 +121,38 @@ export function detectGitReposInPaths(paths = []) {
   return detected;
 }
 
+export function normalizeUserInputSig(raw) {
+  return String(raw || '').trim().replace(/\s+/g, ' ').slice(0, 300);
+}
+
+export function shouldPromoteWorkspaceActive(payload = {}, cached = null, prevActive = null) {
+  const convId = String(payload?.conversationId || '').trim();
+  const eventName = String(payload?.hookEventName || '').trim();
+  const isSubagent = Boolean(payload?.parentConversationId || payload?.isSubagent);
+  if (isSubagent) return false;
+  if (!prevActive) return true;
+  if (convId && prevActive.conversationId === convId) return true;
+
+  const hasInput = typeof payload?.lastUserInput === 'string';
+  const sig = hasInput ? normalizeUserInputSig(payload.lastUserInput) : '';
+  const isAutomated = /^\[(GitHub Wakeup|Slack|Notice|Message|System|plan review)\]/i.test(sig);
+
+  if (eventName === 'SessionStart') {
+    return !isAutomated;
+  }
+  if (eventName === 'PreInvocation' && hasInput) {
+    return Boolean(sig && !isAutomated && sig !== String(cached?.lastUserInputSig || ''));
+  }
+  if (!eventName && !hasInput) {
+    return true;
+  }
+  return Boolean(sig && !isAutomated && sig !== String(cached?.lastUserInputSig || ''));
+}
+
 export function ensureWorkspaceProjectsRegistered(
   db,
   workspacePaths = [],
-  { conversationId = '', force = false } = {}
+  { conversationId = '', force = false, updateActive = true, lastUserInputSig = '' } = {}
 ) {
   const cleanPaths = Array.from(
     new Set((workspacePaths || []).map((p) => String(p || '').trim()).filter(Boolean))
@@ -200,6 +228,7 @@ export function ensureWorkspaceProjectsRegistered(
     }
   }
 
+  const cleanInputSig = normalizeUserInputSig(lastUserInputSig);
   const context = {
     conversationId: String(conversationId || ''),
     workspacePaths: cleanPaths,
@@ -209,6 +238,7 @@ export function ensureWorkspaceProjectsRegistered(
       alias: d.alias,
     })),
     projectIds: Array.from(new Set(matchedProjectIds)),
+    ...(cleanInputSig ? { lastUserInputSig: cleanInputSig } : {}),
     updatedAt: Date.now(),
   };
 
@@ -217,7 +247,8 @@ export function ensureWorkspaceProjectsRegistered(
     if (context.detectedRepos.length > 0) {
       db.setKv('last_detected_workspace_context', context);
     }
-    const shouldUpdateActive = cleanPaths.length > 0 || Boolean(context.conversationId);
+    const shouldUpdateActive =
+      Boolean(updateActive) && (cleanPaths.length > 0 || Boolean(context.conversationId));
     if (shouldUpdateActive) {
       db.setKv('active_workspace_context', context);
     }

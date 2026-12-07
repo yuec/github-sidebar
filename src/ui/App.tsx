@@ -67,7 +67,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.4';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.5';
 
 const PANE_ID =
   globalThis.crypto?.randomUUID?.() ||
@@ -99,6 +99,7 @@ export default function WakeupApp() {
   const [projects, setProjects] = React.useState<ProjectConfig[]>([]);
   const [sessions, setSessions] = React.useState<SessionItem[]>([]);
   const [activeWorkspace, setActiveWorkspace] = React.useState<WorkspaceContext | null>(null);
+  const [workspaceSource, setWorkspaceSource] = React.useState<string>('global_active');
   const [lastDetectedWorkspace, setLastDetectedWorkspace] = React.useState<WorkspaceContext | null>(null);
   const [hasLegacyWakeAgents, setHasLegacyWakeAgents] = React.useState(false);
   const [legacyWakeAgentIds, setLegacyWakeAgentIds] = React.useState<string[]>([]);
@@ -119,8 +120,7 @@ export default function WakeupApp() {
   // Filter & navigation state
   const [searchQuery, setSearchQuery] = React.useState('');
   const [searchResults, setSearchResults] = React.useState<SessionItem[] | null>(null);
-  const [scopeMode, setScopeMode] = React.useState<'current' | 'all'>('all');
-  const [scopeManuallySet, setScopeManuallySet] = React.useState(false);
+  const [repoScope, setRepoScope] = React.useState<string>('auto');
   const [filterChip, setFilterChip] = React.useState<'all' | 'pending' | 'unread'>('all');
   const [typeFilter, setTypeFilter] = React.useState<'all' | 'pr' | 'issue' | 'closed'>('all');
 
@@ -166,11 +166,10 @@ export default function WakeupApp() {
   bootPhaseRef.current = bootPhase;
   const activeSessionRef = React.useRef<SessionItem | null>(null);
   const capabilitiesRef = React.useRef<HostCaps | null>(null);
-  const scopeManuallySetRef = React.useRef(false);
+  const autoSelectScopeRef = React.useRef<string>('');
 
   activeSessionRef.current = activeSession;
   capabilitiesRef.current = capabilities;
-  scopeManuallySetRef.current = scopeManuallySet;
 
   const showToast = React.useCallback((msg: string) => {
     setToastMsg(msg);
@@ -228,16 +227,17 @@ export default function WakeupApp() {
       }
     }
     if (Array.isArray(data.projects)) {
-      setProjects(data.projects);
-      const hasCurrent = data.projects.some((p) => p.isCurrentWorkspace);
-      if (!hasCurrent) {
-        setScopeMode('all');
-      } else if (!scopeManuallySetRef.current) {
-        setScopeMode('current');
-      }
+      const nextProjects = data.projects;
+      setProjects(nextProjects);
+      setRepoScope((prev) =>
+        prev === 'auto' || prev === 'all' || nextProjects.some((p) => p.id === prev)
+          ? prev
+          : 'auto'
+      );
     }
     if (Array.isArray(data.sessions)) setSessions(data.sessions);
     if ('activeWorkspace' in data) setActiveWorkspace(data.activeWorkspace ?? null);
+    if (typeof data.workspaceSource === 'string') setWorkspaceSource(data.workspaceSource);
     if ('lastDetectedWorkspace' in data) setLastDetectedWorkspace(data.lastDetectedWorkspace ?? null);
     if (typeof data.hasLegacyWakeAgents === 'boolean') setHasLegacyWakeAgents(data.hasLegacyWakeAgents);
     if (Array.isArray(data.legacyWakeAgentIds)) setLegacyWakeAgentIds(data.legacyWakeAgentIds);
@@ -484,12 +484,29 @@ export default function WakeupApp() {
   );
 
   const scopedProjects = React.useMemo(() => {
-    const hasCurrent = projects.some((p) => p.isCurrentWorkspace);
-    if (hasCurrent && scopeMode === 'current' && projects.length > 1) {
-      return projects.filter((p) => p.isCurrentWorkspace);
+    if (repoScope === 'all' || projects.length <= 1) {
+      return projects;
     }
-    return projects;
-  }, [projects, scopeMode]);
+    if (repoScope === 'auto') {
+      const current = projects.filter((p) => p.isCurrentWorkspace);
+      return current.length > 0 ? current : projects;
+    }
+    const pinned = projects.filter((p) => p.id === repoScope);
+    return pinned.length > 0 ? pinned : projects;
+  }, [projects, repoScope]);
+
+  const scopedProjectIds = React.useMemo(
+    () => new Set(scopedProjects.map((p) => p.id)),
+    [scopedProjects]
+  );
+
+  const visibleActiveSession = React.useMemo(
+    () =>
+      activeSession && (scopedProjects.length === 0 || scopedProjectIds.has(activeSession.project_id))
+        ? activeSession
+        : null,
+    [activeSession, scopedProjects.length, scopedProjectIds]
+  );
 
   const allSourceSessions = React.useMemo(() => {
     const q = searchQuery.trim();
@@ -521,12 +538,15 @@ export default function WakeupApp() {
   }, [allSourceSessions, filterChip, typeFilter]);
 
   const activeProject = React.useMemo(
-    () => (activeSession ? projects.find((p) => p.id === activeSession.project_id) : undefined),
-    [activeSession, projects]
+    () =>
+      visibleActiveSession
+        ? projects.find((p) => p.id === visibleActiveSession.project_id)
+        : undefined,
+    [visibleActiveSession, projects]
   );
 
   const parsedThread = React.useMemo(() => {
-    if (!activeSession) {
+    if (!visibleActiveSession) {
       return {
         openParsed: null,
         items: [] as Array<{
@@ -541,8 +561,8 @@ export default function WakeupApp() {
     }
 
     const openParsed = parseMessageIdentity({
-      authorLogin: activeSession.author_login || 'author',
-      body: activeSession.body || '',
+      authorLogin: visibleActiveSession.author_login || 'author',
+      body: visibleActiveSession.body || '',
       projectAgentId: activeProject?.agentId || '',
     });
 
@@ -584,29 +604,56 @@ export default function WakeupApp() {
       .map(([name, tone]) => ({ name, tone }));
 
     return { openParsed, items, botCount, participants };
-  }, [activeProject?.agentId, activeSession, timeline]);
+  }, [activeProject?.agentId, visibleActiveSession, timeline]);
 
   // Actions
-  const handleSelectSession = async (sessionKey: string) => {
-    if (activeSession?.session_key !== sessionKey) {
-      setSpeakerFilter('');
-      setExpandedBotIds({});
+  const handleSelectSession = React.useCallback(
+    async (sessionKey: string) => {
+      if (activeSessionRef.current?.session_key !== sessionKey) {
+        setSpeakerFilter('');
+        setExpandedBotIds({});
+      }
+      setGhConfirmPending(false);
+      setMobileView('detail');
+      setLoadingSession(true);
+      try {
+        await callAppTool('app_select_session', {
+          sessionKey,
+          refresh: false,
+          paneId: PANE_ID,
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoadingSession(false);
+      }
+    },
+    [callAppTool, showToast]
+  );
+
+  React.useEffect(() => {
+    const scopeSig = `${repoScope}:${scopedProjects.map((p) => p.id).join(',')}`;
+    if (visibleActiveSession) {
+      autoSelectScopeRef.current = '';
+      return;
     }
-    setGhConfirmPending(false);
-    setMobileView('detail');
-    setLoadingSession(true);
-    try {
-      await callAppTool('app_select_session', {
-        sessionKey,
-        refresh: false,
-        paneId: PANE_ID,
-      });
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingSession(false);
+    if (bootPhase !== 'ready' || loadingSession || scopedProjects.length === 0) return;
+    if (autoSelectScopeRef.current === scopeSig) return;
+    const firstInScope = sessions.find((s) => scopedProjectIds.has(s.project_id));
+    if (firstInScope) {
+      autoSelectScopeRef.current = scopeSig;
+      void handleSelectSession(firstInScope.session_key);
     }
-  };
+  }, [
+    bootPhase,
+    handleSelectSession,
+    loadingSession,
+    repoScope,
+    scopedProjectIds,
+    scopedProjects,
+    sessions,
+    visibleActiveSession,
+  ]);
 
   const handleTriggerIssueWakeup = async (sessionKey: string) => {
     try {
@@ -688,7 +735,7 @@ export default function WakeupApp() {
   };
 
   const handleAttachContextOnly = async () => {
-    if (!capabilities?.updateModelContext || !activeSession) return;
+    if (!capabilities?.updateModelContext || !visibleActiveSession) return;
     const recent = timeline
       .slice(-8)
       .map(
@@ -697,9 +744,9 @@ export default function WakeupApp() {
       )
       .join('\n');
     const brief = [
-      `GitHub ${activeSession.kind === 'pr' ? 'PR' : 'Issue'} ${activeSession.repo}#${activeSession.number}: ${activeSession.title}`,
-      `URL: ${activeSession.html_url}`,
-      `Labels: ${(activeSession.labels || []).map((l) => l.name).join(', ') || 'none'}`,
+      `GitHub ${visibleActiveSession.kind === 'pr' ? 'PR' : 'Issue'} ${visibleActiveSession.repo}#${visibleActiveSession.number}: ${visibleActiveSession.title}`,
+      `URL: ${visibleActiveSession.html_url}`,
+      `Labels: ${(visibleActiveSession.labels || []).map((l) => l.name).join(', ') || 'none'}`,
       '',
       recent || '(暂无评论)',
     ].join('\n');
@@ -708,13 +755,13 @@ export default function WakeupApp() {
         { type: 'text', text: brief },
         {
           type: 'resource_link',
-          uri: `github-wakeup://session/${activeSession.repo}/${activeSession.number}`,
-          name: `${activeSession.repo}#${activeSession.number}`,
+          uri: `github-wakeup://session/${visibleActiveSession.repo}/${visibleActiveSession.number}`,
+          name: `${visibleActiveSession.repo}#${visibleActiveSession.number}`,
           mimeType: 'text/plain',
         },
       ],
     });
-    showToast(`已附带 ${activeSession.repo}#${activeSession.number} 上下文`);
+    showToast(`已附带 ${visibleActiveSession.repo}#${visibleActiveSession.number} 上下文`);
   };
 
   const buildPayloadWithQuote = (text: string) => {
@@ -729,7 +776,7 @@ export default function WakeupApp() {
   };
 
   const handleSubmitComposer = async () => {
-    if (!activeSession) return;
+    if (!visibleActiveSession) return;
     const raw = composerValue.trim();
     if (!raw) return;
 
@@ -739,9 +786,9 @@ export default function WakeupApp() {
         return;
       }
       const payload = buildPayloadWithQuote(raw);
-      const fullMsg = `[GitHub Wakeup] ${activeSession.repo} ${
-        activeSession.kind === 'pr' ? `PR #${activeSession.number}` : `#${activeSession.number}`
-      } | 本地讨论\n${payload}\n\nref: repo=${activeSession.repo} number=${activeSession.number} kind=${activeSession.kind} action=local_chat event=ui:${Date.now()}`;
+      const fullMsg = `[GitHub Wakeup] ${visibleActiveSession.repo} ${
+        visibleActiveSession.kind === 'pr' ? `PR #${visibleActiveSession.number}` : `#${visibleActiveSession.number}`
+      } | 本地讨论\n${payload}\n\nref: repo=${visibleActiveSession.repo} number=${visibleActiveSession.number} kind=${visibleActiveSession.kind} action=local_chat event=ui:${Date.now()}`;
 
       if (capabilities?.updateModelContext) {
         const recent = timeline
@@ -756,8 +803,8 @@ export default function WakeupApp() {
             {
               type: 'text',
               text: [
-                `GitHub ${activeSession.kind === 'pr' ? 'PR' : 'Issue'} ${activeSession.repo}#${activeSession.number}: ${activeSession.title}`,
-                `URL: ${activeSession.html_url}`,
+                `GitHub ${visibleActiveSession.kind === 'pr' ? 'PR' : 'Issue'} ${visibleActiveSession.repo}#${visibleActiveSession.number}: ${visibleActiveSession.title}`,
+                `URL: ${visibleActiveSession.html_url}`,
                 recent || '(暂无评论)',
               ].join('\n'),
             },
@@ -774,7 +821,7 @@ export default function WakeupApp() {
       return;
     }
 
-    if (activeSession.source !== 'demo' && !ghConfirmPending) {
+    if (visibleActiveSession.source !== 'demo' && !ghConfirmPending) {
       setGhConfirmPending(true);
       if (ghConfirmTimerRef.current) clearTimeout(ghConfirmTimerRef.current);
       ghConfirmTimerRef.current = setTimeout(() => setGhConfirmPending(false), 3500);
@@ -785,10 +832,10 @@ export default function WakeupApp() {
     setGhConfirmPending(false);
     const body = buildPayloadWithQuote(raw);
     try {
-      await callAppTool('app_reply_github', { sessionKey: activeSession.session_key, body });
+      await callAppTool('app_reply_github', { sessionKey: visibleActiveSession.session_key, body });
       setComposerValue('');
       setComposerQuote(null);
-      showToast(activeSession.source === 'demo' ? '已在示例时间线添加评论' : '已发表评论到 GitHub');
+      showToast(visibleActiveSession.source === 'demo' ? '已在示例时间线添加评论' : '已发表评论到 GitHub');
     } catch (err) {
       showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -813,6 +860,9 @@ export default function WakeupApp() {
       const cnt = summary?.detectedRepos?.length || 0;
       const reg = summary?.registeredCount || 0;
       if (cnt > 0) {
+        if (summary?.scanSource === 'manual' && summary?.projectIds?.[0]) {
+          setRepoScope(summary.projectIds[0]);
+        }
         showToast(
           reg > 0
             ? `已扫描并新增 ${reg} 个 GitHub 仓库（共探测 ${cnt} 个）`
@@ -1146,14 +1196,11 @@ export default function WakeupApp() {
             scopedProjects={scopedProjects}
             allSourceSessions={allSourceSessions}
             filteredSessions={filteredSessions}
-            activeSessionKey={activeSession?.session_key || null}
+            activeSessionKey={visibleActiveSession?.session_key || null}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
-            scopeMode={scopeMode}
-            onScopeChange={(m) => {
-              setScopeMode(m);
-              setScopeManuallySet(true);
-            }}
+            repoScope={repoScope}
+            onRepoScopeChange={setRepoScope}
             filterChip={filterChip}
             onFilterChipChange={setFilterChip}
             typeFilter={typeFilter}
@@ -1203,7 +1250,7 @@ export default function WakeupApp() {
               detailVisible ? 'flex' : 'hidden'
             )}
           >
-            {!activeSession || !parsedThread.openParsed ? (
+            {!visibleActiveSession || !parsedThread.openParsed ? (
               <Empty className="m-auto border-none">
                 {initError ? (
                   <EmptyHeader>
@@ -1213,6 +1260,41 @@ export default function WakeupApp() {
                     <EmptyTitle className="text-destructive">初始化异常</EmptyTitle>
                     <EmptyDescription className="text-xs">{initError}</EmptyDescription>
                   </EmptyHeader>
+                ) : scopedProjects.length === 1 ? (
+                  <>
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <GitBranch />
+                      </EmptyMedia>
+                      <EmptyTitle>
+                        {scopedProjects[0].alias || scopedProjects[0].repo} 暂无 Issue / PR
+                      </EmptyTitle>
+                      <EmptyDescription className="text-xs">
+                        该仓库尚未同步到 Issue 或 Pull Request（不会混入其他仓库的会话）。
+                      </EmptyDescription>
+                    </EmptyHeader>
+                    <EmptyContent>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void handleSyncProject(scopedProjects[0])}
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          立即同步
+                        </Button>
+                        {projects.length > 1 && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setRepoScope('all')}
+                          >
+                            查看全部仓库 ({projects.length})
+                          </Button>
+                        )}
+                      </div>
+                    </EmptyContent>
+                  </>
                 ) : (
                   <>
                     <EmptyHeader>
@@ -1244,7 +1326,7 @@ export default function WakeupApp() {
             ) : (
               <div className="flex min-h-0 flex-1 flex-col">
                 <ConversationHeader
-                  session={activeSession}
+                  session={visibleActiveSession}
                   project={activeProject}
                   totalProjects={projects.length}
                   participants={parsedThread.participants}
@@ -1264,15 +1346,15 @@ export default function WakeupApp() {
                   }
                   onBackMobile={() => setMobileView('list')}
                   onCopyText={copyTextSafe}
-                  onWakeIssue={() => handleTriggerIssueWakeup(activeSession.session_key)}
+                  onWakeIssue={() => handleTriggerIssueWakeup(visibleActiveSession.session_key)}
                   onOpenGitHub={() => {
-                    if (activeSession.html_url) openExternalUrl(activeSession.html_url);
+                    if (visibleActiveSession.html_url) openExternalUrl(visibleActiveSession.html_url);
                   }}
                   onRefreshSession={async () => {
                     setLoadingSession(true);
                     try {
                       await callAppTool('app_select_session', {
-                        sessionKey: activeSession.session_key,
+                        sessionKey: visibleActiveSession.session_key,
                         refresh: true,
                         paneId: PANE_ID,
                       });
@@ -1285,32 +1367,32 @@ export default function WakeupApp() {
                   }}
                   onTogglePin={() =>
                     callAppTool('app_mark_session', {
-                      sessionKey: activeSession.session_key,
-                      pinned: !activeSession.pinned,
+                      sessionKey: visibleActiveSession.session_key,
+                      pinned: !visibleActiveSession.pinned,
                     }).then(() => {})
                   }
                   onToggleRead={() =>
                     callAppTool('app_mark_session', {
-                      sessionKey: activeSession.session_key,
-                      markRead: activeSession.unread_count > 0,
+                      sessionKey: visibleActiveSession.session_key,
+                      markRead: visibleActiveSession.unread_count > 0,
                     }).then(() => {})
                   }
                   onToggleMute={() =>
                     callAppTool('app_mark_session', {
-                      sessionKey: activeSession.session_key,
-                      muted: !activeSession.muted,
+                      sessionKey: visibleActiveSession.session_key,
+                      muted: !visibleActiveSession.muted,
                     }).then(() => {})
                   }
                   onSaveBinding={async (convId) => {
                     await callAppTool('app_bind_issue_session', {
-                      sessionKey: activeSession.session_key,
+                      sessionKey: visibleActiveSession.session_key,
                       conversationId: convId,
                     });
                     showToast('会话关联已更新');
                   }}
                   onChangeRouteOverride={async (routeMode) => {
                     await callAppTool('app_mark_session', {
-                      sessionKey: activeSession.session_key,
+                      sessionKey: visibleActiveSession.session_key,
                       routeModeOverride: VALID_MODES.includes(routeMode) ? routeMode : '',
                     });
                     showToast('已更新该条目路由策略');
@@ -1319,7 +1401,7 @@ export default function WakeupApp() {
 
                 {/* shadcn/ui AI Elements MessageScroller Viewport */}
                 <MessageScrollerProvider
-                  key={activeSession.session_key}
+                  key={visibleActiveSession.session_key}
                   autoScroll
                   defaultScrollPosition="start"
                   scrollEdgeThreshold={48}
@@ -1330,9 +1412,9 @@ export default function WakeupApp() {
                       className="px-4 pb-8 pt-4 sm:px-6"
                     >
                       <MessageScrollerContent className="mx-auto w-full max-w-[780px] gap-4">
-                        <MessageScrollerItem messageId={`open-${activeSession.session_key}`}>
+                        <MessageScrollerItem messageId={`open-${visibleActiveSession.session_key}`}>
                           <OpeningContextCard
-                            session={activeSession}
+                            session={visibleActiveSession}
                             openParsed={parsedThread.openParsed}
                             collapseHtmlComments={collapseComments}
                             onOpenLink={openExternalUrl}
@@ -1498,7 +1580,7 @@ export default function WakeupApp() {
 
                 {/* Floating PromptInput */}
                 <PromptInput
-                  activeSession={activeSession}
+                  activeSession={visibleActiveSession}
                   mode={composerMode}
                   onModeChange={(m) => {
                     setComposerMode(m);
@@ -1531,7 +1613,10 @@ export default function WakeupApp() {
           onTabChange={setSheetTab}
           config={config}
           activeWorkspace={activeWorkspace}
+          workspaceSource={workspaceSource}
           lastDetectedWorkspace={lastDetectedWorkspace}
+          repoScope={repoScope}
+          onRepoScopeChange={setRepoScope}
           serverOutdated={serverOutdated}
           serverVersion={serverBootVersion}
           clientVersion={CLIENT_UI_VERSION}

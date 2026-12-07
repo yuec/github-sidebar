@@ -62,8 +62,8 @@ export interface SessionSidebarProps {
   activeSessionKey: string | null;
   searchQuery: string;
   onSearchChange: (q: string) => void;
-  scopeMode: 'current' | 'all';
-  onScopeChange: (mode: 'current' | 'all') => void;
+  repoScope: string;
+  onRepoScopeChange: (scope: string) => void;
   filterChip: 'all' | 'pending' | 'unread';
   onFilterChipChange: (chip: 'all' | 'pending' | 'unread') => void;
   typeFilter: 'all' | 'pr' | 'issue' | 'closed';
@@ -91,8 +91,8 @@ export function SessionSidebar({
   activeSessionKey,
   searchQuery,
   onSearchChange,
-  scopeMode,
-  onScopeChange,
+  repoScope,
+  onRepoScopeChange,
   filterChip,
   onFilterChipChange,
   typeFilter,
@@ -113,7 +113,12 @@ export function SessionSidebar({
   const [collapsedProjects, setCollapsedProjects] = React.useState<Record<string, boolean>>({});
 
   const hasCurrent = projects.some((p) => p.isCurrentWorkspace);
-  const showScope = hasCurrent && projects.length > 1;
+  const currentProject = projects.find((p) => p.isCurrentWorkspace);
+  const showScope = projects.length > 1;
+  const effectiveScope =
+    repoScope === 'auto' || repoScope === 'all' || projects.some((p) => p.id === repoScope)
+      ? repoScope
+      : 'auto';
 
   const scopedIds = React.useMemo(() => new Set(scopedProjects.map((p) => p.id)), [scopedProjects]);
   const scopedSessions = React.useMemo(
@@ -181,12 +186,24 @@ export function SessionSidebar({
         </div>
 
         {showScope && (
-          <Tabs value={scopeMode} onValueChange={(v) => onScopeChange(v as 'current' | 'all')}>
-            <TabsList className="grid w-full grid-cols-2">
-              <TabsTrigger value="current">当前仓库</TabsTrigger>
-              <TabsTrigger value="all">全部 ({projects.length})</TabsTrigger>
-            </TabsList>
-          </Tabs>
+          <Select value={effectiveScope} onValueChange={onRepoScopeChange}>
+            <SelectTrigger className="h-7 w-full bg-background px-2 text-[11px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">
+                {hasCurrent
+                  ? `自动跟随: ${currentProject?.alias || currentProject?.repo}`
+                  : '自动跟随（当前无绑定）'}
+              </SelectItem>
+              {projects.map((p) => (
+                <SelectItem key={p.id} value={p.id}>
+                  {`${p.alias || p.repo}${p.isCurrentWorkspace ? ' (最近活跃)' : ''}`}
+                </SelectItem>
+              ))}
+              <SelectItem value="all">全部仓库 ({projects.length})</SelectItem>
+            </SelectContent>
+          </Select>
         )}
 
         {/* Single-row Filter Bar */}

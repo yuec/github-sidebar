@@ -44,7 +44,10 @@ export interface SettingsSheetProps {
   onTabChange: (tab: SettingsTab) => void;
   config: GlobalConfig | null;
   activeWorkspace: WorkspaceContext | null;
+  workspaceSource?: string;
   lastDetectedWorkspace: WorkspaceContext | null;
+  repoScope: string;
+  onRepoScopeChange: (scope: string) => void;
   serverOutdated?: boolean;
   serverVersion?: string | null;
   clientVersion?: string;
@@ -90,10 +93,13 @@ export function SettingsSheet({
   onTabChange,
   config,
   activeWorkspace,
+  workspaceSource = 'global_active',
   lastDetectedWorkspace,
+  repoScope,
+  onRepoScopeChange,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.4',
+  clientVersion = '1.6.5',
   sidecar,
   ghAuth,
   agentApi,
@@ -212,6 +218,10 @@ export function SettingsSheet({
   const currentWsIds = new Set(activeWorkspace?.projectIds || []);
 
   const primaryRepoProject = React.useMemo(() => {
+    if (repoScope && repoScope !== 'auto' && repoScope !== 'all') {
+      const pinned = realProjects.find((p) => p.id === repoScope);
+      if (pinned) return pinned;
+    }
     const idCandidates = [
       ...(activeWorkspace?.projectIds || []),
       ...(lastDetectedWorkspace?.projectIds || []),
@@ -229,7 +239,7 @@ export function SettingsSheet({
       if (hit) return hit;
     }
     return realProjects[0] || null;
-  }, [realProjects, activeWorkspace, lastDetectedWorkspace]);
+  }, [realProjects, repoScope, activeWorkspace, lastDetectedWorkspace]);
 
   React.useEffect(() => {
     setQrAgentId(primaryRepoProject?.agentId || config?.defaultAgentId || ghAuth?.userLogin || '');
@@ -434,12 +444,25 @@ export function SettingsSheet({
                     : [];
 
                   if (hasActiveRepos) {
+                    const isExactConv = workspaceSource === 'conversation';
+                    const shortConv = activeWorkspace?.conversationId
+                      ? activeWorkspace.conversationId.slice(0, 8)
+                      : '';
                     return (
                       <div className="space-y-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-2.5 py-2 text-[11.5px]">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
+                          <span className="flex flex-wrap items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
                             <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                            当前会话已识别仓库 ({activeWorkspace?.detectedRepos.length})
+                            <span>
+                              {isExactConv
+                                ? `当前会话已识别仓库 (${activeWorkspace?.detectedRepos.length})`
+                                : `最近活跃会话已识别仓库 (${activeWorkspace?.detectedRepos.length})`}
+                            </span>
+                            {shortConv && (
+                              <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">
+                                会话 {shortConv}
+                              </Badge>
+                            )}
                           </span>
                           <Button
                             variant="ghost"
@@ -561,6 +584,48 @@ export function SettingsSheet({
                     {scanningWs ? '扫描中...' : '扫描添加'}
                   </Button>
                 </div>
+
+                {realProjects.length > 0 && (
+                  <div className="space-y-1.5 rounded-lg border bg-background/70 px-2.5 py-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        当前面板锁定仓库
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Button
+                          variant={repoScope === 'auto' ? 'default' : 'outline'}
+                          size="xs"
+                          onClick={() => onRepoScopeChange('auto')}
+                        >
+                          跟随活跃会话
+                        </Button>
+                        {realProjects.map((p) => (
+                          <Button
+                            key={p.id}
+                            variant={repoScope === p.id ? 'default' : 'outline'}
+                            size="xs"
+                            className="font-mono"
+                            onClick={() => onRepoScopeChange(p.id)}
+                          >
+                            {p.alias || p.repo}
+                          </Button>
+                        ))}
+                        {realProjects.length > 1 && (
+                          <Button
+                            variant={repoScope === 'all' ? 'default' : 'outline'}
+                            size="xs"
+                            onClick={() => onRepoScopeChange('all')}
+                          >
+                            全部 ({realProjects.length})
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] leading-snug text-muted-foreground">
+                      提示：新建空白对话需发送首条消息后才会触发工作区 Hook；未发消息或切换历史对话时，可直接点选上方仓库锁定当前面板（不受后台运行会话干扰）。
+                    </p>
+                  </div>
+                )}
 
                 <div className="space-y-2.5 border-t pt-2.5">
                   {primaryRepoProject ? (

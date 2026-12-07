@@ -92,10 +92,34 @@ function computeHeartbeatHealth(project, hbState) {
   };
 }
 
-function getEffectiveProjects(db, cfg) {
+function extractCallConversationId(extra) {
+  const meta = extra?._meta;
+  return String(
+    meta?.conversationId || meta?.['com.google.antigravity/conversationId'] || ''
+  ).trim();
+}
+
+function resolveWorkspaceContext(db, extra) {
+  const callConvId = extractCallConversationId(extra);
+  if (callConvId) {
+    const perConv = db.getKv(`workspace_context:${callConvId}`, null);
+    if (perConv) {
+      return { activeWorkspace: perConv, workspaceSource: 'conversation' };
+    }
+  }
+  return {
+    activeWorkspace: db.getKv('active_workspace_context', null),
+    workspaceSource: 'global_active',
+  };
+}
+
+function getEffectiveProjects(db, cfg, activeWorkspaceOverride = undefined) {
   const real = Array.isArray(cfg.projects) ? cfg.projects : [];
   const rawList = real.length > 0 ? real : cfg.demoMode && !cfg.demoCleared ? getDemoProjects() : [];
-  const activeWorkspace = db.getKv('active_workspace_context', null);
+  const activeWorkspace =
+    activeWorkspaceOverride !== undefined
+      ? activeWorkspaceOverride
+      : db.getKv('active_workspace_context', null);
   const currentIds = new Set(
     Array.isArray(activeWorkspace?.projectIds) ? activeWorkspace.projectIds : []
   );
@@ -197,12 +221,13 @@ function formatSessionTranscript(session, timeline = []) {
   return lines.join('\n');
 }
 
-function buildUiState(db, cfg, { paneId = null } = {}) {
+function buildUiState(db, cfg, { paneId = null, extra = null } = {}) {
   if (cfg.demoMode && !cfg.demoCleared && cfg.projects.length === 0) {
     ensureDemoData(db);
   }
 
-  const projects = getEffectiveProjects(db, cfg);
+  const { activeWorkspace, workspaceSource } = resolveWorkspaceContext(db, extra);
+  const projects = getEffectiveProjects(db, cfg, activeWorkspace);
   const sessions = db.listSessions({ limit: 300 });
   let activeView = db.getActiveView();
 
@@ -236,7 +261,8 @@ function buildUiState(db, cfg, { paneId = null } = {}) {
       notifyDesktop: cfg.notifyDesktop,
       projects: cfg.projects,
     },
-    activeWorkspace: db.getKv('active_workspace_context', null),
+    activeWorkspace,
+    workspaceSource,
     lastDetectedWorkspace: db.getKv('last_detected_workspace_context', null),
     hasLegacyWakeAgents: listLegacyWakeAgents().length > 0,
     legacyWakeAgentIds: listLegacyWakeAgents(),
@@ -507,7 +533,7 @@ server.registerTool(
       db.setActiveView(args.projectId, projSessions[0]?.session_key || null);
     }
 
-    const state = buildUiState(db, cfg);
+    const state = buildUiState(db, cfg, { extra });
     const summary = [
       `GitHub Wakeup ready (${cfg.demoMode && cfg.projects.length === 0 ? 'Demo Mode' : 'Live Mode'}, wakeupEnabled=${cfg.wakeupEnabled}).`,
       `Projects: ${state.projects.length} | Cached sessions: ${state.sessions.length}.`,
@@ -1115,7 +1141,7 @@ server.registerTool(
     if (args.refreshAuth) {
       await resolveGhAuthCached(db, { force: true }).catch(() => {});
     }
-    const state = buildUiState(db, cfg, { paneId: args.paneId || null });
+    const state = buildUiState(db, cfg, { paneId: args.paneId || null, extra });
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: state,
@@ -1135,7 +1161,7 @@ server.registerTool(
     },
     _meta: { ui: { visibility: ['app'] } },
   },
-  async (args = {}) => {
+  async (args = {}, extra = {}) => {
     const db = getDb();
     const cfg = loadConfig();
     if (args.paneId) {
@@ -1162,7 +1188,7 @@ server.registerTool(
       };
     }
 
-    const state = buildUiState(db, cfg, { paneId: args.paneId || null });
+    const state = buildUiState(db, cfg, { paneId: args.paneId || null, extra });
     return {
       content: [{ type: 'text', text: 'updated' }],
       structuredContent: {
@@ -1596,7 +1622,7 @@ server.registerTool(
         return {
           content: [{ type: 'text', text: 'invalid_path' }],
           structuredContent: {
-            ...buildUiState(db, cfgBefore),
+            ...buildUiState(db, cfgBefore, { extra }),
             scanSummary: {
               detectedRepos: [],
               registeredCount: 0,
@@ -1609,14 +1635,15 @@ server.registerTool(
         };
       }
       const scanRes = ensureWorkspaceProjectsRegistered(db, [manualPath], {
-        conversationId: String(extra?._meta?.conversationId || activeCtx?.conversationId || ''),
+        conversationId: String(extractCallConversationId(extra) || activeCtx?.conversationId || ''),
         force: Boolean(args.force),
+        updateActive: true,
       });
       const cfg = loadConfig();
       return {
         content: [{ type: 'text', text: `detected:${scanRes.detectedRepos.length}` }],
         structuredContent: {
-          ...buildUiState(db, cfg),
+          ...buildUiState(db, cfg, { extra }),
           scanSummary: {
             detectedRepos: scanRes.detectedRepos,
             registeredCount: scanRes.registeredProjects.length,
@@ -1667,7 +1694,7 @@ server.registerTool(
       return {
         content: [{ type: 'text', text: 'detected:0' }],
         structuredContent: {
-          ...buildUiState(db, cfgBefore),
+          ...buildUiState(db, cfgBefore, { extra }),
           scanSummary: {
             detectedRepos: [],
             registeredCount: 0,
@@ -1682,17 +1709,18 @@ server.registerTool(
 
     const scanRes = ensureWorkspaceProjectsRegistered(db, paths, {
       conversationId: String(
-        extra?._meta?.conversationId ||
+        extractCallConversationId(extra) ||
           (scanSource === 'recent' ? lastDetectedCtx?.conversationId : activeCtx?.conversationId) ||
           ''
       ),
       force: Boolean(args.force),
+      updateActive: scanSource === 'call' || scanSource === 'active',
     });
     const cfg = loadConfig();
     return {
       content: [{ type: 'text', text: `detected:${scanRes.detectedRepos.length}` }],
       structuredContent: {
-        ...buildUiState(db, cfg),
+        ...buildUiState(db, cfg, { extra }),
         scanSummary: {
           detectedRepos: scanRes.detectedRepos,
           registeredCount: scanRes.registeredProjects.length,
