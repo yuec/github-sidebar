@@ -38,7 +38,7 @@ function sleep(ms) {
 }
 
 export async function runPollerSidecar({
-  pollTickDelayMs = 5000,
+  pollTickDelayMs = 3000,
   transientRetryBackoffMs = DEFAULT_TRANSIENT_RETRY_BACKOFF_MS,
   clientOpts = {},
   execFn = null,
@@ -161,7 +161,7 @@ export async function runPollerSidecar({
     for (const project of enabledProjects) {
       if (stopped) break;
       const intervalMs =
-        Math.max(15, Number(project.pollIntervalSec || cfg.defaultPollIntervalSec || 300)) * 1000;
+        Math.max(15, Number(project.pollIntervalSec || cfg.defaultPollIntervalSec || 30)) * 1000;
       const dueAt = nextProjectRunAt.get(project.id) || 0;
       if (dueAt && now < dueAt) {
         continue;

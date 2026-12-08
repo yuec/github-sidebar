@@ -15,6 +15,8 @@ import { detectRepoGitHubIdentity } from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);
 
+export const CLOSED_SYNC_INTERVAL_MS = 300_000;
+
 export function extractLastPageFromLink(linkHeader = '') {
   const m = String(linkHeader || '').match(/<[^>]*[?&]page=(\d+)[^>]*>\s*;\s*rel=["']last["']/i);
   if (!m) return 0;
@@ -783,6 +785,7 @@ export async function syncSessionDetail(
     isProjectSeeded = false,
     projectBaselineMs = null,
     updatedIso = '',
+    itemCommentsCount = undefined,
     clientOpts = {},
   } = {}
 ) {
@@ -1092,6 +1095,8 @@ export async function syncSessionDetail(
   db.setKv(`detail_seeded:${sessionKey}`, {
     seededAt: Date.now(),
     updatedIso: updatedIso || sessionObj?.updated_at_iso || '',
+    commentsCount:
+      typeof itemCommentsCount === 'number' ? itemCommentsCount : comments.length,
   });
 
   return {
@@ -1335,7 +1340,13 @@ async function syncProjectMentions(
 export async function syncProject(
   db,
   project,
-  { selfLogin = '', force = false, syncClosed = true, clientOpts = {} } = {}
+  {
+    selfLogin = '',
+    force = false,
+    syncClosed = true,
+    closedSyncIntervalMs = CLOSED_SYNC_INTERVAL_MS,
+    clientOpts = {},
+  } = {}
 ) {
   const openRes = await ghApiRequest(
     db,
@@ -1344,25 +1355,43 @@ export async function syncProject(
   );
   const openItems = Array.isArray(openRes.data) ? openRes.data : [];
 
-  let closedItems = [];
-  if (syncClosed) {
-    try {
-      const closedRes = await ghApiRequest(
-        db,
-        `repos/${project.repo}/issues?state=closed&sort=updated&direction=desc&per_page=20`,
-        { force, ...clientOpts }
-      );
-      closedItems = Array.isArray(closedRes.data) ? closedRes.data : [];
-    } catch {
-      // non-fatal
-    }
-  }
-
-  const allItems = [...openItems, ...closedItems];
   const prevByKey = new Map();
   for (const s of db.listSessions({ projectId: project.id, limit: 500 })) {
     prevByKey.set(s.session_key, s);
   }
+
+  const openNumberSet = new Set(openItems.map((it) => Number(it.number)));
+  const hasDisappearedOpen = Array.from(prevByKey.values()).some(
+    (s) => s.state === 'open' && !openNumberSet.has(Number(s.number))
+  );
+
+  let closedItems = [];
+  let closedSynced = false;
+  if (syncClosed) {
+    const lastClosedSync = db.getKv(`closed_sync:${project.id}`, null);
+    const closedEveryMs = Math.max(0, Number(closedSyncIntervalMs ?? CLOSED_SYNC_INTERVAL_MS));
+    const closedDue =
+      force ||
+      !lastClosedSync?.syncedAt ||
+      hasDisappearedOpen ||
+      Date.now() - Number(lastClosedSync.syncedAt || 0) >= closedEveryMs;
+    if (closedDue) {
+      try {
+        const closedRes = await ghApiRequest(
+          db,
+          `repos/${project.repo}/issues?state=closed&sort=updated&direction=desc&per_page=20`,
+          { force, ...clientOpts }
+        );
+        closedItems = Array.isArray(closedRes.data) ? closedRes.data : [];
+        closedSynced = true;
+        db.setKv(`closed_sync:${project.id}`, { syncedAt: Date.now() });
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  const allItems = [...openItems, ...closedItems];
 
   const baselineOnly = project.baselineOnlyOnFirstSync !== false;
   const prevBaseline = db.getKv(`project_baseline:${project.id}`, null);
@@ -1384,7 +1413,7 @@ export async function syncProject(
   const assigneeMatches = [];
   const detailCandidateNumbers = new Set();
   const activeView = db.getActiveView();
-  if (activeView?.projectId === project.id && activeView?.sessionKey) {
+  if (force && activeView?.projectId === project.id && activeView?.sessionKey) {
     const activeSess = db.getSession(activeView.sessionKey);
     if (activeSess) detailCandidateNumbers.add(activeSess.number);
   }
@@ -1528,14 +1557,26 @@ export async function syncProject(
       source: 'github',
     });
 
-    itemMetaByNumber.set(number, { isPr, updatedIso, prevUpdatedIso: prev?.updated_at_iso || '' });
+    itemMetaByNumber.set(number, {
+      isPr,
+      updatedIso,
+      prevUpdatedIso: prev?.updated_at_iso || '',
+      commentsCount: typeof it.comments === 'number' ? it.comments : undefined,
+    });
 
     const prevDetail = db.getKv(`detail_seeded:${sessionKey}`, null);
-    const isUpdated = !prevDetail || (updatedIso && updatedIso !== prevDetail.updatedIso);
+    const hasCommentDelta =
+      typeof it.comments === 'number' &&
+      typeof prevDetail?.commentsCount === 'number' &&
+      it.comments !== prevDetail.commentsCount;
+    const isUpdated =
+      !prevDetail ||
+      (updatedIso && updatedIso !== prevDetail.updatedIso) ||
+      hasCommentDelta;
     if (it.state === 'open') {
       const isInbox = project.prInboxNumber === number;
       const isWatched = Boolean(prev?.pinned || prev?.participated);
-      if (isInbox || isUpdated || isWatched) {
+      if (isUpdated || (force && (isInbox || isWatched))) {
         detailCandidateNumbers.add(number);
       }
     } else if (Boolean(project.watchMentions) && isPr && isUpdated && isProjectSeeded) {
@@ -1664,6 +1705,7 @@ export async function syncProject(
         isProjectSeeded,
         projectBaselineMs,
         updatedIso: meta.updatedIso,
+        itemCommentsCount: meta.commentsCount,
         clientOpts,
       });
       for (const trig of dRes.triggers) {
@@ -1754,6 +1796,8 @@ export async function syncProject(
     openCount: openItems.length,
     matchedOpenCount: labelMatches.length,
     notModified: openRes.notModified,
+    closedSynced,
+    detailSyncedCount: candidateSlice.length,
     labelResult,
     assigneeResult,
     detailTriggers,

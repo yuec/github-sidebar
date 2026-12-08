@@ -446,6 +446,7 @@ export function ensureWorkspaceProjectsRegistered(
         alias: det.alias,
         cwd: det.rootDir,
         agentId: fallbackAgentId,
+        pollIntervalSec: cfg.defaultPollIntervalSec || 30,
         enabled: true,
         wakeupEnabled: true,
         heartbeatEnabled: false,

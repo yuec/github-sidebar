@@ -4274,3 +4274,167 @@ test('default account-related filtering marks assignees/reviewers/mentions/label
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('polling interval defaults to 30s (min 15s) and syncProject skips unchanged watched details and throttles closed sync', async () => {
+  const tmpData = makeTempDir('gw-slim-poll-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { DEFAULT_GLOBAL_CONFIG, normalizeProject } = await import('../src/shared/config.mjs');
+  const { CLOSED_SYNC_INTERVAL_MS, syncProject } = await import('../src/shared/github-client.mjs');
+  const db = openDatabase();
+
+  let openFeed = [];
+  let closedFeed = [];
+  let calls = [];
+  const mockRunner = async (_bin, args) => {
+    const endpoint = String(args[args.length - 1] || '');
+    calls.push(endpoint);
+    if (endpoint.includes('/issues?state=open')) {
+      return {
+        stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(openFeed)}`,
+        stderr: '',
+      };
+    }
+    if (endpoint.includes('/issues?state=closed')) {
+      return {
+        stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(closedFeed)}`,
+        stderr: '',
+      };
+    }
+    return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+  };
+
+  try {
+    // 1. Default 30s & clamp bounds [15, 3600]
+    assert.equal(CLOSED_SYNC_INTERVAL_MS, 300_000);
+    assert.equal(DEFAULT_GLOBAL_CONFIG.defaultPollIntervalSec, 30);
+    assert.equal(normalizeProject({ repo: 'acme/slim' }).pollIntervalSec, 30);
+    assert.equal(normalizeProject({ repo: 'acme/slim', pollIntervalSec: 5 }).pollIntervalSec, 15);
+    assert.equal(
+      normalizeProject({ repo: 'acme/slim', pollIntervalSec: 9999 }).pollIntervalSec,
+      3600
+    );
+
+    const projSlim = {
+      ...normalizeProject({ repo: 'acme/slim', agentId: 'alice' }),
+      id: 'proj-slim',
+      alias: 'slim',
+      enabled: true,
+      wakeupEnabled: true,
+      prInboxNumber: 2,
+      watchMentions: false,
+      watchAssignees: false,
+      watchWorkflows: false,
+      watchPinnedComments: false,
+      baselineOnlyOnFirstSync: true,
+      routeMode: 'active-pane',
+    };
+
+    const makeOpenIssue = (number, { updatedAt = '2026-12-08T01:00:00Z', comments = 0 } = {}) => ({
+      number,
+      title: `Issue ${number}`,
+      body: `Opening ${number}`,
+      state: 'open',
+      user: { login: 'bob' },
+      assignees: [],
+      labels: [],
+      comments,
+      html_url: `https://github.com/acme/slim/issues/${number}`,
+      created_at: '2026-12-08T01:00:00Z',
+      updated_at: updatedAt,
+    });
+
+    // Pass 1: Initial sync seeds open + closed + unseeded open item details
+    openFeed = [makeOpenIssue(1), makeOpenIssue(2)];
+    closedFeed = [];
+    calls = [];
+    const r1 = await syncProject(db, projSlim, {
+      selfLogin: 'alice',
+      syncClosed: true,
+      force: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r1.closedSynced, true);
+    assert.equal(r1.detailSyncedCount, 2);
+
+    // Mark #1 pinned+participated and active_view; #2 is already prInboxNumber=2
+    db.updateSessionFlags('acme/slim#1', { pinned: true, participated: true });
+    db.setActiveView('proj-slim', 'acme/slim#1');
+
+    // Pass 2: Idle background poll (!force) with unchanged items -> ONLY 1 open call!
+    calls = [];
+    const r2 = await syncProject(db, projSlim, {
+      selfLogin: 'alice',
+      syncClosed: true,
+      force: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r2.closedSynced, false);
+    assert.equal(r2.detailSyncedCount, 0);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].includes('/issues?state=open'));
+
+    // Pass 3: Comment count delta on #1 (!force) refreshes ONLY #1 detail, skips #2 and closed
+    openFeed = [makeOpenIssue(1, { comments: 1 }), makeOpenIssue(2)];
+    calls = [];
+    const r3 = await syncProject(db, projSlim, {
+      selfLogin: 'alice',
+      syncClosed: true,
+      force: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r3.closedSynced, false);
+    assert.equal(r3.detailSyncedCount, 1);
+    assert.ok(calls.some((c) => c.includes('/issues/1/comments')));
+    assert.ok(!calls.some((c) => c.includes('/issues/2/comments')));
+
+    // Pass 4: Previously open item #2 disappears from open feed -> immediate closed sync
+    openFeed = [makeOpenIssue(1, { comments: 1 })];
+    calls = [];
+    const r4 = await syncProject(db, projSlim, {
+      selfLogin: 'alice',
+      syncClosed: true,
+      force: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r4.closedSynced, true);
+    assert.equal(r4.detailSyncedCount, 0);
+    assert.ok(calls.some((c) => c.includes('/issues?state=closed')));
+
+    // Pass 5: Manual refresh (force: true) forces closed + watched/active_view detail
+    calls = [];
+    const r5 = await syncProject(db, projSlim, {
+      selfLogin: 'alice',
+      syncClosed: true,
+      force: true,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r5.closedSynced, true);
+    assert.equal(r5.detailSyncedCount, 1);
+    assert.ok(calls.some((c) => c.includes('/issues?state=closed')));
+    assert.ok(calls.some((c) => c.includes('/issues/1/comments')));
+
+    // Pass 6: Backdating closed_sync timestamp > 5 min triggers scheduled closed sync even on !force
+    db.setKv('closed_sync:proj-slim', { syncedAt: Date.now() - CLOSED_SYNC_INTERVAL_MS - 1000 });
+    calls = [];
+    const r6 = await syncProject(db, projSlim, {
+      selfLogin: 'alice',
+      syncClosed: true,
+      force: false,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r6.closedSynced, true);
+    assert.equal(r6.detailSyncedCount, 0);
+
+    const sheetSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'settings-sheet.tsx'),
+      'utf8'
+    );
+    assert.ok(sheetSrc.includes("useState('30')"));
+    assert.ok(!sheetSrc.includes('\u00b7'));
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

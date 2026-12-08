@@ -114,7 +114,7 @@ export function SettingsSheet({
   onTogglePaneReceive,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.12',
+  clientVersion = '1.6.13',
   sidecar,
   ghAuth,
   agentApi,
@@ -146,7 +146,7 @@ export function SettingsSheet({
   const [savingGlobal, setSavingGlobal] = React.useState(false);
   const [scanningWs, setScanningWs] = React.useState(false);
   const [defaultAgentId, setDefaultAgentId] = React.useState('');
-  const [defaultPollSec, setDefaultPollSec] = React.useState('300');
+  const [defaultPollSec, setDefaultPollSec] = React.useState('30');
   const [defaultModel, setDefaultModel] = React.useState('inherit');
   const [collapseNoise, setCollapseNoise] = React.useState(true);
   const [notifyDesktop, setNotifyDesktop] = React.useState(true);
@@ -159,7 +159,7 @@ export function SettingsSheet({
   const [pfRouteMode, setPfRouteMode] = React.useState('active-pane');
   const [pfProjectConv, setPfProjectConv] = React.useState('');
   const [pfCwd, setPfCwd] = React.useState('');
-  const [pfPollSec, setPfPollSec] = React.useState('300');
+  const [pfPollSec, setPfPollSec] = React.useState('30');
   const [pfModel, setPfModel] = React.useState('inherit');
   const [pfEnabled, setPfEnabled] = React.useState(true);
   const [pfWakeupEnabled, setPfWakeupEnabled] = React.useState(true);
@@ -191,7 +191,7 @@ export function SettingsSheet({
   React.useEffect(() => {
     if (!config) return;
     setDefaultAgentId(config.defaultAgentId || '');
-    setDefaultPollSec(String(config.defaultPollIntervalSec || 300));
+    setDefaultPollSec(String(config.defaultPollIntervalSec || 30));
     setDefaultModel(config.defaultModel || 'inherit');
     setCollapseNoise(config.collapseBotNoise !== false);
     setNotifyDesktop(config.notifyDesktop !== false);
@@ -211,7 +211,7 @@ export function SettingsSheet({
     );
     setPfProjectConv(p?.projectConversationId || '');
     setPfCwd(p?.cwd || '');
-    setPfPollSec(String(p?.pollIntervalSec || config?.defaultPollIntervalSec || 300));
+    setPfPollSec(String(p?.pollIntervalSec || config?.defaultPollIntervalSec || 30));
     setPfModel(p?.model || 'inherit');
     setPfEnabled(p ? Boolean(p.enabled) : true);
     setPfWakeupEnabled(p ? p.wakeupEnabled !== false : true);
@@ -348,7 +348,7 @@ export function SettingsSheet({
       cwd: pfCwd.trim(),
       routeMode: pfRouteMode,
       projectConversationId: pfProjectConv.trim(),
-      pollIntervalSec: Number(pfPollSec || 300),
+      pollIntervalSec: Number(pfPollSec || 30),
       model: pfModel,
       enabled: pfEnabled,
       wakeupEnabled: pfWakeupEnabled,
@@ -974,7 +974,7 @@ export function SettingsSheet({
                         wakeupEnabled: Boolean(config?.wakeupEnabled),
                         autoRegisterWorkspace: config?.autoRegisterWorkspace !== false,
                         defaultAgentId: defaultAgentId.trim(),
-                        defaultPollIntervalSec: Number(defaultPollSec || 300),
+                        defaultPollIntervalSec: Number(defaultPollSec || 30),
                         defaultModel,
                         collapseBotNoise: collapseNoise,
                         notifyDesktop,
@@ -995,7 +995,7 @@ export function SettingsSheet({
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label>默认轮询间隔 (秒，15-3600)</Label>
+                    <Label>默认轮询间隔 (秒，15-3600，默认 30)</Label>
                     <Input
                       type="number"
                       min={15}
