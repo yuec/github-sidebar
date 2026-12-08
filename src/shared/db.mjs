@@ -59,6 +59,9 @@ export function openDatabase(dbPath = getDbPath()) {
     CREATE INDEX IF NOT EXISTS idx_sessions_project
       ON sessions (project_id, pinned DESC, pending_wakeup DESC, unread_count DESC, last_event_at DESC);
 
+    CREATE INDEX IF NOT EXISTS idx_sessions_project_time
+      ON sessions (project_id, last_event_at DESC, number DESC);
+
     CREATE TABLE IF NOT EXISTS timeline_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       session_key TEXT NOT NULL,
@@ -101,6 +104,20 @@ export function openDatabase(dbPath = getDbPath()) {
       first_seen_at INTEGER NOT NULL,
       last_seen_at INTEGER NOT NULL,
       cleared_at INTEGER DEFAULT 0,
+      PRIMARY KEY (project_id, state_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS assignee_states (
+      project_id TEXT NOT NULL,
+      state_key TEXT NOT NULL,
+      session_key TEXT NOT NULL,
+      assignee_login TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      generation INTEGER NOT NULL DEFAULT 1,
+      seeded INTEGER NOT NULL DEFAULT 0,
+      first_seen_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      cleared_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (project_id, state_key)
     );
 
@@ -471,9 +488,7 @@ function wrapDb(db) {
         FROM sessions s
         LEFT JOIN issue_sessions i ON i.session_key = s.session_key
         ${where}
-        ORDER BY s.pinned DESC,
-                 (CASE WHEN s.pending_wakeup = 1 OR s.unread_count > 0 THEN 1 ELSE 0 END) DESC,
-                 s.last_event_at DESC,
+        ORDER BY s.last_event_at DESC,
                  s.number DESC
         LIMIT ?
       `)
@@ -830,6 +845,143 @@ function wrapDb(db) {
       baselineSeeded,
       clearedKeys,
     };
+  }
+
+  /**
+   * Reconciles active assignee states for a project (edge-triggered, including self-assignment).
+   * Uses an independent seed key `assignee_seeded:<projectId>` so turning on watchAssignees never floods existing backlog.
+   */
+  function reconcileProjectAssigneeStates(
+    projectId,
+    currentMatches = [],
+    { baselineOnly = true } = {}
+  ) {
+    const pid = String(projectId);
+    const now = Date.now();
+    const seededKey = `assignee_seeded:${pid}`;
+    const alreadySeeded = Boolean(getKv(seededKey, null));
+    const isBaseline = !alreadySeeded && baselineOnly;
+
+    const currentMap = new Map();
+    for (const m of currentMatches || []) {
+      if (m?.stateKey) currentMap.set(m.stateKey, m);
+    }
+
+    const newlyTriggered = [];
+    const baselineSeeded = [];
+    const clearedKeys = [];
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const existingRows = db
+        .prepare(
+          'SELECT state_key, session_key, assignee_login, active, generation, seeded FROM assignee_states WHERE project_id = ?'
+        )
+        .all(pid);
+      const existingMap = new Map(existingRows.map((r) => [r.state_key, r]));
+
+      const insertStmt = db.prepare(`
+        INSERT INTO assignee_states (
+          project_id, state_key, session_key, assignee_login, active, generation, seeded, first_seen_at, last_seen_at, cleared_at
+        ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 0)
+      `);
+      const reactivateStmt = db.prepare(`
+        UPDATE assignee_states
+        SET assignee_login = ?, active = 1, generation = ?, seeded = ?, last_seen_at = ?, cleared_at = 0
+        WHERE project_id = ? AND state_key = ?
+      `);
+      const touchStmt = db.prepare(`
+        UPDATE assignee_states SET last_seen_at = ? WHERE project_id = ? AND state_key = ?
+      `);
+      const clearStmt = db.prepare(`
+        UPDATE assignee_states SET active = 0, cleared_at = ? WHERE project_id = ? AND state_key = ?
+      `);
+
+      for (const [stateKey, match] of currentMap.entries()) {
+        const prev = existingMap.get(stateKey);
+        if (!prev) {
+          const gen = 1;
+          insertStmt.run(
+            pid,
+            stateKey,
+            match.sessionKey,
+            match.assigneeLogin,
+            gen,
+            isBaseline ? 1 : 0,
+            now,
+            now
+          );
+          if (isBaseline) {
+            baselineSeeded.push({ ...match, generation: gen, eventKey: `assignee:${stateKey}#${gen}` });
+          } else {
+            newlyTriggered.push({ ...match, generation: gen, eventKey: `assignee:${stateKey}#${gen}` });
+          }
+        } else if (Number(prev.active) === 0) {
+          const nextGen = Number(prev.generation || 1) + 1;
+          reactivateStmt.run(
+            match.assigneeLogin,
+            nextGen,
+            isBaseline ? 1 : 0,
+            now,
+            pid,
+            stateKey
+          );
+          if (isBaseline) {
+            baselineSeeded.push({
+              ...match,
+              generation: nextGen,
+              eventKey: `assignee:${stateKey}#${nextGen}`,
+            });
+          } else {
+            newlyTriggered.push({
+              ...match,
+              generation: nextGen,
+              eventKey: `assignee:${stateKey}#${nextGen}`,
+            });
+          }
+        } else {
+          touchStmt.run(now, pid, stateKey);
+        }
+      }
+
+      const stillActiveSessions = new Set();
+      for (const m of currentMatches || []) {
+        if (m?.sessionKey) stillActiveSessions.add(m.sessionKey);
+      }
+
+      for (const prev of existingRows) {
+        if (Number(prev.active) === 1 && !currentMap.has(prev.state_key)) {
+          clearStmt.run(now, pid, prev.state_key);
+          clearedKeys.push(prev.state_key);
+          if (!stillActiveSessions.has(prev.session_key)) {
+            db.prepare(
+              "UPDATE sessions SET pending_wakeup = 0, pending_action = '' WHERE session_key = ? AND pending_action = '指派'"
+            ).run(prev.session_key);
+          }
+        }
+      }
+
+      setKvStmt.run(seededKey, JSON.stringify({ seededAt: now }), now);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    if (newlyTriggered.length > 0 || baselineSeeded.length > 0 || clearedKeys.length > 0) {
+      bumpSyncSeq();
+    }
+
+    return {
+      isBaseline,
+      newlyTriggered,
+      baselineSeeded,
+      clearedKeys,
+    };
+  }
+
+  function clearProjectAssigneeSeed(projectId) {
+    db.prepare('DELETE FROM kv_state WHERE key = ?').run(`assignee_seeded:${String(projectId)}`);
   }
 
   function reconcileWorkflowRuns(projectId, repo, runs, { baselineOnly = true } = {}) {
@@ -1495,6 +1647,7 @@ function wrapDb(db) {
       }
       db.prepare('DELETE FROM sessions WHERE project_id = ?').run(pid);
       db.prepare('DELETE FROM label_states WHERE project_id = ?').run(pid);
+      db.prepare('DELETE FROM assignee_states WHERE project_id = ?').run(pid);
       db.prepare('DELETE FROM workflow_states WHERE project_id = ?').run(pid);
       db.prepare('DELETE FROM wakeup_log WHERE project_id = ?').run(pid);
       db.prepare('DELETE FROM pane_wakeup_owners WHERE project_id = ?').run(pid);
@@ -1526,6 +1679,7 @@ function wrapDb(db) {
       db.prepare("DELETE FROM timeline_events WHERE source = 'demo'").run();
       db.prepare("DELETE FROM sessions WHERE source = 'demo'").run();
       db.prepare("DELETE FROM label_states WHERE project_id LIKE 'demo-%'").run();
+      db.prepare("DELETE FROM assignee_states WHERE project_id LIKE 'demo-%'").run();
       db.prepare("DELETE FROM workflow_states WHERE project_id LIKE 'demo-%'").run();
       db.prepare("DELETE FROM wakeup_log WHERE project_id LIKE 'demo-%'").run();
       db.prepare("DELETE FROM pane_wakeup_owners WHERE project_id LIKE 'demo-%'").run();
@@ -1570,6 +1724,8 @@ function wrapDb(db) {
     touchIssueSessionDispatch,
     seedInheritedLabelStates,
     reconcileProjectLabelStates,
+    reconcileProjectAssigneeStates,
+    clearProjectAssigneeSeed,
     reconcileWorkflowRuns,
     tryInsertWakeupClaim,
     updateWakeupStatus,

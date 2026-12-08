@@ -3108,3 +3108,370 @@ test('Transient gh api retry, formatted sync errors, fast backoff, live aggregat
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('Edge-triggered watchAssignees allows self-assignment without loops/storms, and listSessions sorts strictly by time desc', async () => {
+  const tmpData = makeTempDir('gw-assignees-sort-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { normalizeProject } = await import('../src/shared/config.mjs');
+  const { syncProject } = await import('../src/shared/github-client.mjs');
+  const db = openDatabase();
+
+  let openFeed = [];
+  let pass = 0;
+  const mockRunner = async (_bin, args) => {
+    const endpoint = String(args[args.length - 1] || '');
+    if (endpoint.includes('/issues?state=open')) {
+      return {
+        stdout: `HTTP/2.0 200 OK\r\nETag: "open-${pass}"\r\n\r\n${JSON.stringify(openFeed)}`,
+        stderr: '',
+      };
+    }
+    return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+  };
+
+  try {
+    // 1. Default watchAssignees is false
+    const defaultsProj = normalizeProject({ repo: 'acme/alpha', agentId: 'dev-bot' });
+    assert.equal(defaultsProj.watchAssignees, false);
+
+    const projAlpha = {
+      ...defaultsProj,
+      id: 'proj-alpha',
+      alias: 'alpha',
+      enabled: true,
+      wakeupEnabled: true,
+      watchMentions: false,
+      watchWorkflows: false,
+      watchPinnedComments: false,
+      watchAssignees: true,
+      baselineOnlyOnFirstSync: true,
+      routeMode: 'active-pane',
+    };
+
+    // Simulate already-synced repo (project_seeded exists, assignee_seeded does NOT)
+    db.setKv('project_seeded:proj-alpha', { seededAt: 1000 });
+    db.setKv('project_baseline:proj-alpha', { baselineMs: 1000, seededAt: 1000 });
+
+    // Pass 1: enabling watchAssignees seeds existing open assigned #10 without flooding
+    pass = 1;
+    openFeed = [
+      {
+        number: 10,
+        title: 'Existing assigned issue',
+        body: 'Old backlog',
+        state: 'open',
+        user: { login: 'alice' },
+        assignees: [{ login: 'alice' }],
+        labels: [],
+        html_url: 'https://github.com/acme/alpha/issues/10',
+        created_at: '2026-12-08T01:00:00Z',
+        updated_at: '2026-12-08T01:00:00Z',
+      },
+    ];
+    const r1 = await syncProject(db, projAlpha, {
+      selfLogin: 'alice',
+      syncClosed: false,
+      force: true,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r1.detailTriggers.length, 0);
+    assert.equal(r1.assigneeResult.isBaseline, true);
+    assert.equal(r1.assigneeResult.baselineSeeded.length, 1);
+    assert.equal(
+      db.getWakeupLogByEventKey('assignee:acme/alpha#10::alice#1')?.status,
+      'seeded'
+    );
+    assert.equal(db.getSession('acme/alpha#10')?.pending_wakeup, false);
+
+    // Pass 2: new self-authored + self-assigned #11 triggers ONCE
+    pass = 2;
+    openFeed = [
+      ...openFeed,
+      {
+        number: 11,
+        title: 'Self assigned new issue',
+        body: 'Fix sidebar sorting',
+        state: 'open',
+        user: { login: 'alice' },
+        assignees: [{ login: 'alice' }],
+        labels: [],
+        html_url: 'https://github.com/acme/alpha/issues/11',
+        created_at: '2026-12-08T02:00:00Z',
+        updated_at: '2026-12-08T02:00:00Z',
+      },
+    ];
+    const r2 = await syncProject(db, projAlpha, {
+      selfLogin: 'alice',
+      syncClosed: false,
+      force: true,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r2.detailTriggers.length, 1);
+    assert.equal(r2.detailTriggers[0].action, '指派');
+    assert.equal(r2.detailTriggers[0].matchedRule, 'assignee:@alice');
+    assert.equal(r2.detailTriggers[0].eventKey, 'assignee:acme/alpha#11::alice#1');
+    assert.equal(db.getSession('acme/alpha#11')?.pending_action, '指派');
+
+    // Pass 3: repeated sync while still assigned never loops
+    pass = 3;
+    const r3 = await syncProject(db, projAlpha, {
+      selfLogin: 'alice',
+      syncClosed: false,
+      force: true,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r3.detailTriggers.length, 0);
+
+    // Pass 4: unassigning #11 and #10 resets #11 without clobbering label pending_wakeup on #10
+    pass = 4;
+    db.updateSessionFlags('acme/alpha#10', { pending_wakeup: true, pending_action: '派活' });
+    openFeed = [
+      {
+        ...openFeed[0],
+        assignees: [],
+        labels: [{ name: '叫醒:dev-bot' }],
+      },
+      {
+        ...openFeed[1],
+        assignees: [],
+      },
+    ];
+    const r4 = await syncProject(db, projAlpha, {
+      selfLogin: 'alice',
+      syncClosed: false,
+      force: true,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r4.assigneeResult.clearedKeys.length, 2);
+    assert.equal(db.getSession('acme/alpha#11')?.pending_wakeup, false);
+    assert.equal(db.getSession('acme/alpha#10')?.pending_wakeup, true);
+    assert.equal(db.getSession('acme/alpha#10')?.pending_action, '派活');
+    const st11Cleared = db.raw
+      .prepare("SELECT active FROM assignee_states WHERE session_key = 'acme/alpha#11'")
+      .get();
+    assert.equal(st11Cleared?.active, 0);
+
+    // Pass 5: re-assigning #11 fires generation #2
+    pass = 5;
+    openFeed = [
+      openFeed[0],
+      {
+        ...openFeed[1],
+        assignees: [{ login: 'alice' }],
+      },
+    ];
+    const r5 = await syncProject(db, projAlpha, {
+      selfLogin: 'alice',
+      syncClosed: false,
+      force: true,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r5.detailTriggers.length, 1);
+    assert.equal(r5.detailTriggers[0].eventKey, 'assignee:acme/alpha#11::alice#2');
+
+    // Pass 6 & 7: disabling watchAssignees clears seed; re-enabling seeds backlog assigned while OFF
+    pass = 6;
+    await syncProject(
+      db,
+      { ...projAlpha, watchAssignees: false },
+      {
+        selfLogin: 'alice',
+        syncClosed: false,
+        force: true,
+        clientOpts: { runnerFn: mockRunner },
+      }
+    );
+    assert.equal(db.getKv('assignee_seeded:proj-alpha', null), null);
+
+    pass = 7;
+    openFeed = [
+      ...openFeed,
+      {
+        number: 12,
+        title: 'Assigned while disabled',
+        body: 'Backlog item',
+        state: 'open',
+        user: { login: 'alice' },
+        assignees: [{ login: 'alice' }],
+        labels: [],
+        html_url: 'https://github.com/acme/alpha/issues/12',
+        created_at: '2026-12-08T03:00:00Z',
+        updated_at: '2026-12-08T03:00:00Z',
+      },
+    ];
+    const r7 = await syncProject(db, projAlpha, {
+      selfLogin: 'alice',
+      syncClosed: false,
+      force: true,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r7.detailTriggers.length, 0);
+    assert.equal(r7.assigneeResult.isBaseline, true);
+    assert.equal(
+      db.getWakeupLogByEventKey('assignee:acme/alpha#12::alice#1')?.status,
+      'seeded'
+    );
+
+    // Muted issue suppression
+    pass = 8;
+    db.upsertSessions([
+      {
+        session_key: 'acme/alpha#13',
+        project_id: 'proj-alpha',
+        repo: 'acme/alpha',
+        number: 13,
+        kind: 'issue',
+        title: 'Muted issue',
+        body: 'muted',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/alpha/issues/13',
+        last_event_at: 100,
+        updated_at_iso: '2026-12-08T03:30:00Z',
+        muted: true,
+        source: 'github',
+      },
+    ]);
+    openFeed = [
+      ...openFeed,
+      {
+        number: 13,
+        title: 'Muted issue',
+        body: 'muted',
+        state: 'open',
+        user: { login: 'alice' },
+        assignees: [{ login: 'alice' }],
+        labels: [],
+        html_url: 'https://github.com/acme/alpha/issues/13',
+        created_at: '2026-12-08T03:30:00Z',
+        updated_at: '2026-12-08T03:30:00Z',
+      },
+    ];
+    const r8 = await syncProject(db, projAlpha, {
+      selfLogin: 'alice',
+      syncClosed: false,
+      force: true,
+      clientOpts: { runnerFn: mockRunner },
+    });
+    assert.equal(r8.detailTriggers.length, 0);
+
+    // deleteProjectData removes assignee_states rows
+    db.deleteProjectData('proj-alpha');
+    const leftRows = db.raw
+      .prepare("SELECT COUNT(*) AS cnt FROM assignee_states WHERE project_id = 'proj-alpha'")
+      .get();
+    assert.equal(Number(leftRows.cnt), 0);
+
+    // 2. Strict time-descending listSessions ordering (unread/pending/pinned do NOT lift old items)
+    db.upsertSessions([
+      {
+        session_key: 'acme/beta#1',
+        project_id: 'proj-beta',
+        repo: 'acme/beta',
+        number: 1,
+        kind: 'issue',
+        title: 'Old unread pinned pending',
+        body: 'old',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/beta/issues/1',
+        last_event_at: 1000,
+        updated_at_iso: '2026-12-07T01:00:00Z',
+        unread_count: 5,
+        pinned: true,
+        pending_wakeup: true,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/beta#2',
+        project_id: 'proj-beta',
+        repo: 'acme/beta',
+        number: 2,
+        kind: 'issue',
+        title: 'Middle read',
+        body: 'mid',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/beta/issues/2',
+        last_event_at: 2000,
+        updated_at_iso: '2026-12-07T02:00:00Z',
+        unread_count: 0,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/beta#3',
+        project_id: 'proj-beta',
+        repo: 'acme/beta',
+        number: 3,
+        kind: 'issue',
+        title: 'Newest read',
+        body: 'new',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/beta/issues/3',
+        last_event_at: 3000,
+        updated_at_iso: '2026-12-07T03:00:00Z',
+        unread_count: 0,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/beta#5',
+        project_id: 'proj-beta',
+        repo: 'acme/beta',
+        number: 5,
+        kind: 'issue',
+        title: 'Tie low',
+        body: 'tie',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/beta/issues/5',
+        last_event_at: 4000,
+        updated_at_iso: '2026-12-07T04:00:00Z',
+        unread_count: 0,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/beta#12',
+        project_id: 'proj-beta',
+        repo: 'acme/beta',
+        number: 12,
+        kind: 'issue',
+        title: 'Tie high',
+        body: 'tie',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/beta/issues/12',
+        last_event_at: 4000,
+        updated_at_iso: '2026-12-07T04:00:00Z',
+        unread_count: 0,
+        source: 'github',
+      },
+    ]);
+    const sortedBeta = db.listSessions({ projectId: 'proj-beta' });
+    assert.deepEqual(
+      sortedBeta.map((s) => s.number),
+      [12, 5, 3, 2, 1]
+    );
+
+    // 3. MCP/UI/bundle static assertions
+    const mcpSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs'),
+      'utf8'
+    );
+    const sheetSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'settings-sheet.tsx'),
+      'utf8'
+    );
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+    assert.ok(mcpSrc.includes('watchAssignees:'));
+    assert.ok(sheetSrc.includes('指派给我自动唤醒'));
+    assert.ok(sheetSrc.includes('支持自己指派给自己'));
+    assert.ok(distHtml.includes('gw-qr-assignees'));
+    assert.ok(!distHtml.includes('\u00b7'));
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

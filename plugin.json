@@ -1,7 +1,7 @@
 {
   "name": "github-wakeup",
   "displayName": "GitHub Wakeup",
-  "version": "1.6.8",
+  "version": "1.6.9",
   "description": "Local GitHub Action wakeup poller and conversational Issue/PR sidebar for Antigravity with active-pane routing and zero-secret gh CLI auth.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

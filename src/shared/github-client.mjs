@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import os from 'node:os';
 import { promisify } from 'node:util';
 import {
+  buildAssigneeStateKey,
   buildLabelStateKey,
   buildSessionKey,
   extractWakeMarkers,
@@ -1307,6 +1308,17 @@ export async function syncProject(
 
   const sessionRecords = [];
   const labelMatches = [];
+  const assigneeTargets = [];
+  const assigneeTargetSet = new Set();
+  for (const candidate of [selfLogin, project.agentId]) {
+    const clean = String(candidate || '').trim().replace(/^@/, '');
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (assigneeTargetSet.has(lower)) continue;
+    assigneeTargetSet.add(lower);
+    assigneeTargets.push(lower);
+  }
+  const assigneeMatches = [];
   const detailCandidateNumbers = new Set();
   const activeView = db.getActiveView();
   if (activeView?.projectId === project.id && activeView?.sessionKey) {
@@ -1357,6 +1369,39 @@ export async function syncProject(
           });
           pendingWakeup = true;
           pendingAction = parsed.action;
+        }
+      }
+      if (project.watchAssignees && assigneeTargets.length > 0) {
+        const rawAssignees = [];
+        if (Array.isArray(it.assignees)) {
+          rawAssignees.push(...it.assignees);
+        }
+        if (it.assignee) {
+          rawAssignees.push(it.assignee);
+        }
+        const rawLogins = rawAssignees
+          .map((a) => String(typeof a === 'string' ? a : a?.login || '').trim())
+          .filter(Boolean);
+        let matchedAssignee = '';
+        for (const targetLower of assigneeTargets) {
+          const hit = rawLogins.find((l) => l.toLowerCase() === targetLower);
+          if (hit) {
+            matchedAssignee = hit;
+            break;
+          }
+        }
+        if (matchedAssignee) {
+          assigneeMatches.push({
+            stateKey: buildAssigneeStateKey(project.repo, number, matchedAssignee),
+            sessionKey,
+            number,
+            kind: isPr ? 'pr' : 'issue',
+            title: it.title || `#${number}`,
+            html_url: it.html_url || '',
+            assigneeLogin: matchedAssignee,
+            selfAssigned: isSelfAuthor,
+            summary: it.body || it.title || `#${number}`,
+          });
         }
       }
     } else {
@@ -1455,6 +1500,54 @@ export async function syncProject(
     if (uidComposite) emittedEventUids.add(uidComposite);
     detailTriggers.push(trig);
   };
+
+  let assigneeResult = null;
+  if (project.watchAssignees) {
+    assigneeResult = db.reconcileProjectAssigneeStates(project.id, assigneeMatches, {
+      baselineOnly,
+    });
+    for (const seeded of assigneeResult.baselineSeeded) {
+      db.tryInsertWakeupClaim({
+        eventKey: seeded.eventKey,
+        projectId: project.id,
+        sessionKey: seeded.sessionKey,
+        repo: project.repo,
+        number: seeded.number,
+        kind: seeded.kind,
+        matchedRule: `assignee:@${seeded.assigneeLogin}`,
+        routeMode: project.routeMode,
+        status: 'seeded',
+        detail: '指派监控首次同步基线建档（不自动唤醒历史指派）',
+        promptPreview: `[Baseline] ${project.repo}#${seeded.number} ${seeded.title}`,
+      });
+    }
+    for (const trig of assigneeResult.newlyTriggered) {
+      const sess = db.getSession(trig.sessionKey);
+      if (!sess || sess.muted) continue;
+      if (!db.hasWakeupEvent?.(trig.eventKey) && !db.hasPausedEventKey?.(project.id, trig.eventKey)) {
+        db.incrementSessionUnread(trig.sessionKey, 1);
+      }
+      db.updateSessionFlags(trig.sessionKey, {
+        pending_wakeup: true,
+        pending_action: '指派',
+      });
+      const freshSess = db.getSession(trig.sessionKey) || sess;
+      const uid = `assignee:${trig.assigneeLogin.toLowerCase()}:${trig.generation}`;
+      pushUniqueTrigger(
+        {
+          eventKey: trig.eventKey,
+          eventUid: uid,
+          session: freshSess,
+          action: '指派',
+          matchedRule: `assignee:@${trig.assigneeLogin}`,
+          summary: trig.summary,
+        },
+        uid
+      );
+    }
+  } else {
+    db.clearProjectAssigneeSeed?.(project.id);
+  }
 
   // Run repo-wide @mention scan BEFORE syncSessionDetail so getTimelineEvent observes pre-edit bodies
   await syncProjectMentions(db, project, {
@@ -1579,6 +1672,7 @@ export async function syncProject(
     matchedOpenCount: labelMatches.length,
     notModified: openRes.notModified,
     labelResult,
+    assigneeResult,
     detailTriggers,
     workflowTriggers,
   };

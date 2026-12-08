@@ -669,6 +669,7 @@ server.registerTool(
       prInboxNumber: z.number().int().positive().nullable().optional().describe('Optional PR number monitored as an inbox.'),
       watchWorkflows: z.boolean().optional().describe('Monitor GitHub Actions workflow_run failures and recoveries.'),
       watchMentions: z.boolean().optional().describe('Monitor @<ghLogin> / @agentId mentions across all repo Issues and PRs (default true).'),
+      watchAssignees: z.boolean().optional().describe('Trigger wakeup once when an open Issue/PR is assigned to @<ghLogin> / @agentId, including self-assignment (default false).'),
       watchPinnedComments: z.boolean().optional().describe('Monitor new comments on pinned/participated issues.'),
       heartbeatEnabled: z.boolean().optional().describe('Enable heartbeat comment updates (default false).'),
       heartbeatIssue: z.number().int().positive().nullable().optional().describe('Issue number for heartbeat comment updates.'),

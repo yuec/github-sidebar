@@ -34,6 +34,7 @@ export interface ProjectConfig {
   prInboxNumber: number | null;
   watchWorkflows: boolean;
   watchMentions: boolean;
+  watchAssignees?: boolean;
   watchPinnedComments: boolean;
   heartbeatEnabled: boolean;
   heartbeatIssue: number | null;

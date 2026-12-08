@@ -98,6 +98,7 @@ export function normalizeProject(raw = {}, fallbackId = '') {
     prInboxNumber: Number.isFinite(prInboxRaw) && prInboxRaw > 0 ? Math.round(prInboxRaw) : null,
     watchWorkflows: Boolean(src.watchWorkflows),
     watchMentions: typeof src.watchMentions === 'boolean' ? src.watchMentions : true,
+    watchAssignees: Boolean(src.watchAssignees),
     watchPinnedComments:
       typeof src.watchPinnedComments === 'boolean' ? src.watchPinnedComments : false,
     // Strictly disabled by default to avoid conflicting with existing wake-agent launchd jobs.

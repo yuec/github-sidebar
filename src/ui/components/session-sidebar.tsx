@@ -435,7 +435,13 @@ export function SessionSidebar({
           </div>
         ) : (
           scopedProjects.map((proj) => {
-            const projSessions = filteredSessions.filter((s) => s.project_id === proj.id);
+            const projSessions = filteredSessions
+              .filter((s) => s.project_id === proj.id)
+              .sort(
+                (a, b) =>
+                  Number(b.last_event_at || 0) - Number(a.last_event_at || 0) ||
+                  Number(b.number || 0) - Number(a.number || 0)
+              );
             if (
               (searchQuery.trim() || filterChip !== 'all' || typeFilter !== 'all') &&
               projSessions.length === 0

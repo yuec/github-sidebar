@@ -140,6 +140,10 @@ export function buildLabelStateKey(repo, number, action) {
   return `${String(repo).trim()}#${Number(number)}:${String(action).trim()}`;
 }
 
+export function buildAssigneeStateKey(repo, number, login) {
+  return `${String(repo || '').trim().toLowerCase()}#${Number(number)}::${String(login || '').trim().toLowerCase()}`;
+}
+
 export function buildAgentConversationTitle(project, session) {
   const prefix = project?.alias || project?.repo || session?.repo || 'GitHub';
   const rawTitle = String(session?.title || '').replace(/\s+/g, ' ').trim();

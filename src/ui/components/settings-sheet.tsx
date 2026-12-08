@@ -114,7 +114,7 @@ export function SettingsSheet({
   onTogglePaneReceive,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.8',
+  clientVersion = '1.6.9',
   sidecar,
   ghAuth,
   agentApi,
@@ -168,6 +168,7 @@ export function SettingsSheet({
   const [pfBaseline, setPfBaseline] = React.useState(true);
   const [pfWatchWf, setPfWatchWf] = React.useState(false);
   const [pfWatchMentions, setPfWatchMentions] = React.useState(false);
+  const [pfWatchAssignees, setPfWatchAssignees] = React.useState(false);
   const [pfWatchPinned, setPfWatchPinned] = React.useState(false);
   const [pfHbEnabled, setPfHbEnabled] = React.useState(false);
   const [pfHbIssue, setPfHbIssue] = React.useState('');
@@ -219,6 +220,7 @@ export function SettingsSheet({
     setPfBaseline(p ? p.baselineOnlyOnFirstSync !== false : true);
     setPfWatchWf(Boolean(p?.watchWorkflows));
     setPfWatchMentions(p ? Boolean(p.watchMentions) : true);
+    setPfWatchAssignees(Boolean(p?.watchAssignees));
     setPfWatchPinned(Boolean(p?.watchPinnedComments));
     setPfHbEnabled(Boolean(p?.heartbeatEnabled));
     setPfHbIssue(p?.heartbeatIssue ? String(p.heartbeatIssue) : '');
@@ -356,6 +358,7 @@ export function SettingsSheet({
       baselineOnlyOnFirstSync: pfBaseline,
       watchWorkflows: pfWatchWf,
       watchMentions: pfWatchMentions,
+      watchAssignees: pfWatchAssignees,
       watchPinnedComments: pfWatchPinned,
       customLabelMappings: mappings,
       heartbeatEnabled: pfHbEnabled,
@@ -778,6 +781,30 @@ export function SettingsSheet({
                                   void handleQuickPatch(
                                     { watchMentions: checked },
                                     checked ? '已开启 @提及自动唤醒' : '已关闭 @提及自动唤醒'
+                                  )
+                                }
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <label htmlFor="gw-qr-assignees" className="cursor-pointer text-xs font-medium">
+                                  指派给我自动唤醒
+                                </label>
+                                <p className="text-[11px] text-muted-foreground">
+                                  Issue / PR 新增指派给 {mentionDesc} 时触发一次（支持自己指派给自己，首次开启只建基线）
+                                </p>
+                              </div>
+                              <Switch
+                                id="gw-qr-assignees"
+                                checked={Boolean(primaryRepoProject.watchAssignees)}
+                                disabled={savingQuickRule}
+                                onCheckedChange={(checked) =>
+                                  void handleQuickPatch(
+                                    { watchAssignees: checked },
+                                    checked
+                                      ? '已开启指派给我自动唤醒（首次同步仅建基线）'
+                                      : '已关闭指派给我自动唤醒'
                                   )
                                 }
                               />
@@ -1306,6 +1333,10 @@ export function SettingsSheet({
                         <div className="flex items-center justify-between text-xs text-muted-foreground">
                           <span>监听任意 Issue / PR 的 @登录账号 / @agentId 提及（含主楼、评论与代码行内评论）</span>
                           <Switch checked={pfWatchMentions} onCheckedChange={setPfWatchMentions} />
+                        </div>
+                        <div className="flex items-center justify-between text-xs text-muted-foreground">
+                          <span>监听 Issue / PR 指派给我（含自己指派给自己，边沿触发不自环）</span>
+                          <Switch checked={pfWatchAssignees} onCheckedChange={setPfWatchAssignees} />
                         </div>
                         <div className="flex items-center justify-between text-xs text-muted-foreground">
                           <span>监听置顶/已参与会话的新评论</span>
