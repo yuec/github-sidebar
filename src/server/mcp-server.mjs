@@ -23,6 +23,7 @@ import {
   checkGhAuth,
   formatGhApiError,
   postGitHubComment,
+  resolveProjectIdentity,
   syncSessionDetail,
 } from '../shared/github-client.mjs';
 import { getAgentApiResolution, getConfigPath, getDataDir } from '../shared/paths.mjs';
@@ -125,6 +126,7 @@ function getEffectiveProjects(db, cfg, activeWorkspaceOverride = undefined) {
   const currentIds = new Set(
     Array.isArray(activeWorkspace?.projectIds) ? activeWorkspace.projectIds : []
   );
+  const cachedAuth = db.getKv('gh_auth_cache', null);
   const mapped = rawList.map((p) => {
     const rawSyncState = db.getKv(`project_sync:${p.id}`, null);
     let syncState = rawSyncState;
@@ -141,8 +143,15 @@ function getEffectiveProjects(db, cfg, activeWorkspaceOverride = undefined) {
       };
     }
     const hbState = db.getKv(`heartbeat_state:${p.id}`, null);
+    const ident = p.isDemo
+      ? { login: '', source: 'demo', gitLocalUserName: '', effectiveAgentId: p.agentId || '' }
+      : resolveProjectIdentity(p, cachedAuth, { defaultAgentId: cfg?.defaultAgentId || '' });
     return {
       ...p,
+      resolvedLogin: ident.login,
+      resolvedLoginSource: ident.source,
+      gitLocalUserName: ident.gitLocalUserName,
+      effectiveAgentId: ident.effectiveAgentId,
       isCurrentWorkspace: currentIds.has(p.id),
       syncState,
       heartbeatHealth: computeHeartbeatHealth(p, hbState),
@@ -210,6 +219,8 @@ function compactSessionListItem(s) {
     author_login: s.author_login,
     html_url: s.html_url,
     labels: s.labels,
+    assignees: Array.isArray(s.assignees) ? s.assignees : [],
+    reviewers: Array.isArray(s.reviewers) ? s.reviewers : [],
     last_actor: s.last_actor,
     last_preview: s.last_preview,
     last_event_at: s.last_event_at,
@@ -224,6 +235,7 @@ function compactSessionListItem(s) {
     source: s.source,
     bound_conversation_id: s.bound_conversation_id,
     bound_route_mode: s.bound_route_mode,
+    ...(typeof s.related_to_me === 'boolean' ? { related_to_me: s.related_to_me } : {}),
   };
 }
 
@@ -268,11 +280,16 @@ function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null }
 
   const { activeWorkspace, workspaceSource } = resolveWorkspaceContext(db, extra);
   const projects = getEffectiveProjects(db, cfg, activeWorkspace);
-  const sessions = db.listSessions({ limit: 300 });
+  const cachedAuth = db.getKv('gh_auth_cache', null);
+  const rawSessions = db.listSessions({ limit: 300 });
+  const sessions = db.annotateSessionsRelation(rawSessions, projects, {
+    ghLogin: cachedAuth?.userLogin || '',
+    defaultAgentId: cfg?.defaultAgentId || '',
+  });
   let activeView = db.getActiveView();
 
   if (!activeView?.sessionKey || !sessions.some((s) => s.session_key === activeView.sessionKey)) {
-    const first = sessions[0] || null;
+    const first = sessions.find((s) => s.related_to_me !== false) || sessions[0] || null;
     activeView = first
       ? db.setActiveView(first.project_id, first.session_key)
       : { projectId: projects[0]?.id || null, sessionKey: null, updatedAt: Date.now() };
@@ -285,7 +302,14 @@ function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null }
     db.touchPaneSession(cleanPane, activeView.sessionKey || '');
   }
 
-  const activeSession = activeView.sessionKey ? db.getSession(activeView.sessionKey) : null;
+  const rawActiveSession = activeView.sessionKey ? db.getSession(activeView.sessionKey) : null;
+  const activeSession = rawActiveSession
+    ? sessions.find((s) => s.session_key === rawActiveSession.session_key) ||
+      db.annotateSessionsRelation([rawActiveSession], projects, {
+        ghLogin: cachedAuth?.userLogin || '',
+        defaultAgentId: cfg?.defaultAgentId || '',
+      })[0]
+    : null;
   const timeline = activeSession ? db.listTimelineEvents(activeSession.session_key, { limit: 200 }) : [];
 
   return {
@@ -632,7 +656,7 @@ server.registerTool(
         : projects
             .map(
               (p) =>
-                `- [${p.id}] ${p.alias} (${p.repo}) agent=${p.agentId} route=${p.routeMode} poll=${p.pollIntervalSec}s hb=${p.heartbeatHealth.status}${p.isDemo ? ' [DEMO]' : ''}`
+                `- [${p.id}] ${p.alias} (${p.repo}) agent=${p.agentId || p.effectiveAgentId || 'auto'} route=${p.routeMode} poll=${p.pollIntervalSec}s hb=${p.heartbeatHealth.status}${p.isDemo ? ' [DEMO]' : ''}`
             )
             .join('\n');
     return {
@@ -685,7 +709,7 @@ server.registerTool(
       content: [
         {
           type: 'text',
-          text: `Saved project ${project.alias} (${project.repo}) [id=${project.id}, route=${project.routeMode}, agent=${project.agentId}, heartbeatEnabled=${project.heartbeatEnabled}].`,
+          text: `Saved project ${project.alias} (${project.repo}) [id=${project.id}, route=${project.routeMode}, agent=${project.agentId || 'auto'}, heartbeatEnabled=${project.heartbeatEnabled}].`,
         },
       ],
       structuredContent: { project, projects: getEffectiveProjects(db, config) },
@@ -732,6 +756,7 @@ server.registerTool(
       projectId: z.string().optional().describe('Filter by project ID.'),
       filter: z.enum(['all', 'pending', 'unread', 'issue', 'pr', 'closed']).optional().describe('Filter chip (default all).'),
       query: z.string().optional().describe('Search by #number, title, comment text, or label.'),
+      onlyMine: z.boolean().optional().describe('Only return sessions related to the resolved account (default false).'),
       limit: z.number().int().min(1).max(200).optional().describe('Max sessions to return (default 50).'),
     },
   },
@@ -739,12 +764,21 @@ server.registerTool(
     const db = getDb();
     const cfg = loadConfig();
     if (cfg.demoMode && !cfg.demoCleared && cfg.projects.length === 0) ensureDemoData(db);
-    const sessions = db.listSessions({
+    const rawSessions = db.listSessions({
       projectId: args.projectId || null,
       filter: args.filter || 'all',
       query: args.query || '',
-      limit: args.limit || 50,
+      limit: args.onlyMine ? Math.max(200, args.limit || 50) : args.limit || 50,
     });
+    const projects = getEffectiveProjects(db, cfg);
+    const cachedAuth = db.getKv('gh_auth_cache', null);
+    let sessions = db.annotateSessionsRelation(rawSessions, projects, {
+      ghLogin: cachedAuth?.userLogin || '',
+      defaultAgentId: cfg?.defaultAgentId || '',
+    });
+    if (args.onlyMine) {
+      sessions = sessions.filter((s) => s.related_to_me !== false).slice(0, args.limit || 50);
+    }
     const text =
       sessions.length === 0
         ? 'No matching Issue/PR sessions found.'
@@ -794,10 +828,13 @@ server.registerTool(
       const project = findProjectForSession(db, cfg, session);
       if (project) {
         const auth = await resolveGhAuthCached(db);
+        const ident = resolveProjectIdentity(project, auth, {
+          defaultAgentId: cfg?.defaultAgentId || '',
+        });
         const prevBaseline = db.getKv(`project_baseline:${project.id}`, null);
         const dRes = await syncSessionDetail(db, project, session.number, {
           isPr: session.kind === 'pr',
-          selfLogin: auth.userLogin || '',
+          selfLogin: ident.login || auth.userLogin || '',
           force: true,
           baselineOnly: project.baselineOnlyOnFirstSync !== false,
           isProjectSeeded: Boolean(prevBaseline),
@@ -916,11 +953,22 @@ server.registerTool(
     }
 
     const auth = args.dryRun ? { userLogin: '' } : await resolveGhAuthCached(db);
+    const cfg = loadConfig();
+    const project = session
+      ? findProjectForSession(db, cfg, session)
+      : (cfg.projects || []).find((p) => p.repo.toLowerCase() === repo.toLowerCase()) || null;
+    const replySelfLogin = args.dryRun
+      ? ''
+      : project
+        ? resolveProjectIdentity(project, auth, { defaultAgentId: cfg?.defaultAgentId || '' }).login ||
+          auth.userLogin ||
+          ''
+        : auth.userLogin || '';
     const res = await postGitHubComment(db, {
       repo,
       number,
       body: args.body,
-      selfLogin: auth.userLogin || '',
+      selfLogin: replySelfLogin,
       dryRun: Boolean(args.dryRun),
     });
 
@@ -1093,7 +1141,7 @@ server.registerTool(
     description:
       'Optional helper: generate a .github/workflows/agent-wake.yml YAML template for auto-writing <!-- wake:{id}:{delivery} --> markers and auto-labeling PRs/CI failures (not required for @mention or label polling).',
     inputSchema: {
-      agentId: z.string().optional().describe('Default agent identifier (e.g. yuec-ai).'),
+      agentId: z.string().optional().describe('Default agent identifier (optional; leave empty to auto-sync with repo git / gh login).'),
       defaultReviewer: z.string().optional().describe('Optional default PR reviewer agent ID.'),
       prInboxNumber: z.number().int().positive().optional().describe('Optional派活箱 PR number for forwarding notifications.'),
       watchWorkflow: z.boolean().optional().describe('Include workflow_run CI failure notification job (default true).'),
@@ -1372,10 +1420,13 @@ server.registerTool(
       if (project) {
         try {
           const auth = await resolveGhAuthCached(db);
+          const ident = resolveProjectIdentity(project, auth, {
+            defaultAgentId: cfg?.defaultAgentId || '',
+          });
           const prevBaseline = db.getKv(`project_baseline:${project.id}`, null);
           const dRes = await syncSessionDetail(db, project, session.number, {
             isPr: session.kind === 'pr',
-            selfLogin: auth.userLogin || '',
+            selfLogin: ident.login || auth.userLogin || '',
             force: true,
             baselineOnly: project.baselineOnlyOnFirstSync !== false,
             isProjectSeeded: Boolean(prevBaseline),
@@ -1634,11 +1685,17 @@ server.registerTool(
     }
 
     const auth = await resolveGhAuthCached(db);
+    const project = findProjectForSession(db, cfg, session);
+    const selfLogin = project
+      ? resolveProjectIdentity(project, auth, { defaultAgentId: cfg?.defaultAgentId || '' }).login ||
+        auth.userLogin ||
+        ''
+      : auth.userLogin || '';
     await postGitHubComment(db, {
       repo: session.repo,
       number: session.number,
       body: args.body,
-      selfLogin: auth.userLogin || '',
+      selfLogin,
       dryRun: false,
     });
     return {
@@ -1751,11 +1808,17 @@ server.registerTool(
     if (cfg.demoMode && !cfg.demoCleared && cfg.projects.length === 0) {
       ensureDemoData(db);
     }
-    const sessions = db.searchSessionsWithSnippets({
+    const rawSessions = db.searchSessionsWithSnippets({
       projectId: args.projectId || null,
       filter: args.filter || 'all',
       query: args.query || '',
       limit: args.limit || 200,
+    });
+    const projects = getEffectiveProjects(db, cfg);
+    const cachedAuth = db.getKv('gh_auth_cache', null);
+    const sessions = db.annotateSessionsRelation(rawSessions, projects, {
+      ghLogin: cachedAuth?.userLogin || '',
+      defaultAgentId: cfg?.defaultAgentId || '',
     });
     return {
       content: [{ type: 'text', text: `found:${sessions.length}` }],

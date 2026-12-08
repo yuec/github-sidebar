@@ -40,6 +40,10 @@ export interface ProjectConfig {
   heartbeatIssue: number | null;
   heartbeatEveryMin: number;
   inheritedBeatCommentId?: number | null;
+  resolvedLogin?: string;
+  resolvedLoginSource?: string;
+  effectiveAgentId?: string;
+  gitLocalUserName?: string;
   isDemo?: boolean;
   isCurrentWorkspace?: boolean;
   syncState?: {
@@ -81,6 +85,9 @@ export interface SessionItem {
   author_login: string;
   html_url: string;
   labels: GitHubLabel[];
+  assignees?: string[];
+  reviewers?: string[];
+  related_to_me?: boolean;
   last_actor?: string;
   last_preview?: string;
   last_event_at: number;
@@ -163,6 +170,7 @@ export interface GhAuthInfo {
   transient?: boolean;
   method?: string;
   userLogin?: string;
+  accounts?: string[];
   summary: string;
   checkedAt?: number;
 }

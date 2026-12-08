@@ -114,7 +114,7 @@ export function SettingsSheet({
   onTogglePaneReceive,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.11',
+  clientVersion = '1.6.12',
   sidecar,
   ghAuth,
   agentApi,
@@ -155,7 +155,7 @@ export function SettingsSheet({
   const [pfId, setPfId] = React.useState('');
   const [pfRepo, setPfRepo] = React.useState('');
   const [pfAlias, setPfAlias] = React.useState('');
-  const [pfAgentId, setPfAgentId] = React.useState('yuec-ai');
+  const [pfAgentId, setPfAgentId] = React.useState('');
   const [pfRouteMode, setPfRouteMode] = React.useState('active-pane');
   const [pfProjectConv, setPfProjectConv] = React.useState('');
   const [pfCwd, setPfCwd] = React.useState('');
@@ -203,7 +203,7 @@ export function SettingsSheet({
     setPfId(p?.id || '');
     setPfRepo(p?.repo || '');
     setPfAlias(p?.alias || '');
-    setPfAgentId(p?.agentId || config?.defaultAgentId || 'yuec-ai');
+    setPfAgentId(p?.agentId || '');
     setPfRouteMode(
       ['active-pane', 'per-project', 'notify-only'].includes(String(p?.routeMode))
         ? String(p?.routeMode)
@@ -259,14 +259,12 @@ export function SettingsSheet({
   }, [realProjects, repoScope, activeWorkspace, lastDetectedWorkspace]);
 
   React.useEffect(() => {
-    setQrAgentId(primaryRepoProject?.agentId || config?.defaultAgentId || ghAuth?.userLogin || '');
+    setQrAgentId(primaryRepoProject?.agentId || '');
     setQrPrInbox(primaryRepoProject?.prInboxNumber ? String(primaryRepoProject.prInboxNumber) : '');
   }, [
     primaryRepoProject?.id,
     primaryRepoProject?.agentId,
     primaryRepoProject?.prInboxNumber,
-    config?.defaultAgentId,
-    ghAuth?.userLogin,
   ]);
 
   const triggerDiagnosticsRefresh = () => {
@@ -274,8 +272,9 @@ export function SettingsSheet({
       agentId:
         primaryRepoProject?.agentId ||
         config?.defaultAgentId ||
+        primaryRepoProject?.resolvedLogin ||
         ghAuth?.userLogin ||
-        'yuec-ai',
+        'your-agent',
       defaultReviewer: '',
       prInboxNumber: primaryRepoProject?.prInboxNumber || undefined,
       watchWorkflow: Boolean(primaryRepoProject?.watchWorkflows),
@@ -345,7 +344,7 @@ export function SettingsSheet({
       id: pfId.trim() || undefined,
       repo: pfRepo.trim(),
       alias: pfAlias.trim(),
-      agentId: pfAgentId.trim() || 'yuec-ai',
+      agentId: pfAgentId.trim(),
       cwd: pfCwd.trim(),
       routeMode: pfRouteMode,
       projectConversationId: pfProjectConv.trim(),
@@ -727,16 +726,20 @@ export function SettingsSheet({
                 <div className="space-y-2.5 border-t pt-2.5">
                   {primaryRepoProject ? (
                     (() => {
-                      const mentionLogin = diagGh?.userLogin || '';
-                      const mentionAgent = primaryRepoProject.agentId || '';
+                      const mentionLogin = primaryRepoProject.resolvedLogin || diagGh?.userLogin || '';
+                      const mentionAgent = primaryRepoProject.agentId || config?.defaultAgentId || '';
                       const mentionDesc =
-                        mentionLogin && mentionAgent && mentionLogin.toLowerCase() !== mentionAgent.toLowerCase()
+                        mentionLogin &&
+                        mentionAgent &&
+                        mentionLogin.toLowerCase() !== mentionAgent.toLowerCase()
                           ? `@${mentionLogin} / @${mentionAgent}`
-                          : `@${mentionLogin || mentionAgent || 'yuec'}`;
-                      const nextAgentId = qrAgentId.trim() || primaryRepoProject.agentId;
+                          : mentionLogin || mentionAgent
+                            ? `@${mentionLogin || mentionAgent}`
+                            : '当前登录 GitHub 账号（未检测到）';
+                      const nextAgentId = qrAgentId.trim();
                       const nextInbox = Number(qrPrInbox) > 0 ? Math.round(Number(qrPrInbox)) : null;
                       const quickRuleDirty =
-                        nextAgentId !== primaryRepoProject.agentId ||
+                        nextAgentId !== (primaryRepoProject.agentId || '') ||
                         nextInbox !== (primaryRepoProject.prInboxNumber || null);
 
                       return (
@@ -857,11 +860,45 @@ export function SettingsSheet({
 
                           <div className="grid grid-cols-1 items-end gap-2 sm:grid-cols-[1fr_1fr_auto]">
                             <div className="space-y-1">
-                              <Label>执行者代号 (agentId)</Label>
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <Label>执行者代号 (agentId)</Label>
+                                {!primaryRepoProject.agentId ? (
+                                  <Badge
+                                    id="gw-account-sync-badge"
+                                    variant="secondary"
+                                    className="h-4 px-1.5 text-[10px]"
+                                  >
+                                    {primaryRepoProject.resolvedLoginSource?.startsWith('git_')
+                                      ? '自动同步 (仓库 git)'
+                                      : primaryRepoProject.resolvedLoginSource === 'gh_cli'
+                                        ? '自动同步 (gh 登录)'
+                                        : '自动同步 (待登录)'}
+                                  </Badge>
+                                ) : (
+                                  <button
+                                    id="gw-account-sync-badge"
+                                    type="button"
+                                    disabled={savingQuickRule}
+                                    onClick={() =>
+                                      void handleQuickPatch(
+                                        { agentId: '' },
+                                        '已切换为自动跟随当前仓库登录账号'
+                                      )
+                                    }
+                                    className="cursor-pointer text-[10.5px] font-medium text-primary hover:underline"
+                                  >
+                                    恢复自动同步
+                                  </button>
+                                )}
+                              </div>
                               <Input
                                 value={qrAgentId}
                                 onChange={(e) => setQrAgentId(e.target.value)}
-                                placeholder={ghAuth?.userLogin || 'yuec'}
+                                placeholder={
+                                  mentionLogin
+                                    ? `自动同步: ${mentionLogin}`
+                                    : '留空自动跟随 git / gh 账号'
+                                }
                               />
                             </div>
                             <div className="space-y-1">
@@ -891,6 +928,18 @@ export function SettingsSheet({
                               {savingQuickRule ? '保存中...' : '保存规则'}
                             </Button>
                           </div>
+
+                          {primaryRepoProject.gitLocalUserName &&
+                            primaryRepoProject.gitLocalUserName.toLowerCase() !==
+                              mentionLogin.toLowerCase() &&
+                            primaryRepoProject.gitLocalUserName.toLowerCase() !==
+                              mentionAgent.toLowerCase() && (
+                              <p className="text-[11px] text-muted-foreground">
+                                检测到仓库 git user.name 为 {primaryRepoProject.gitLocalUserName}
+                                （如为 GitHub 账号可填入或通过{' '}
+                                <code>git config --local github.user</code> 指定）
+                              </p>
+                            )}
 
                           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground">
                             <span>已废弃界面内 agent-wake.yml 代码配置（标签 叫醒:/评审: 与 @提及 均开箱即用）。</span>
@@ -942,7 +991,7 @@ export function SettingsSheet({
                     <Input
                       value={defaultAgentId}
                       onChange={(e) => setDefaultAgentId(e.target.value)}
-                      placeholder="留空自动使用 gh 登录名或 yuec-ai"
+                      placeholder="留空自动跟随各仓库 git / gh 登录账号"
                     />
                   </div>
                   <div className="space-y-1">
@@ -1169,7 +1218,10 @@ export function SettingsSheet({
                           </div>
                         </div>
                         <div className="text-[11px] text-muted-foreground">
-                          代号 {p.agentId} | 路由 {p.routeMode} | 轮询 {p.pollIntervalSec}s | 心跳{' '}
+                          代号{' '}
+                          {p.agentId ||
+                            (p.resolvedLogin ? `自动(${p.resolvedLogin})` : '自动')}{' '}
+                          | 路由 {p.routeMode} | 轮询 {p.pollIntervalSec}s | 心跳{' '}
                           {p.heartbeatEnabled ? `#${p.heartbeatIssue}` : '关闭'}
                         </div>
                       </div>
@@ -1210,10 +1262,9 @@ export function SettingsSheet({
                     <div className="space-y-1">
                       <Label>执行者代号 (agentId)</Label>
                       <Input
-                        required
                         value={pfAgentId}
                         onChange={(e) => setPfAgentId(e.target.value)}
-                        placeholder="yuec-ai"
+                        placeholder="留空自动跟随仓库 git / gh 账号"
                       />
                     </div>
                     <div className="space-y-1">
@@ -1465,7 +1516,7 @@ export function SettingsSheet({
                     <Input
                       value={importAgentId}
                       onChange={(e) => setImportAgentId(e.target.value)}
-                      placeholder="代号（如 yuec-ai，留空自动探测）"
+                      placeholder="代号（可选，留空自动同步）"
                     />
                     <Button variant="outline" size="sm" onClick={() => onPreviewImport(importAgentId.trim())}>
                       只读预览

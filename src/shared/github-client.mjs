@@ -11,6 +11,7 @@ import {
   matchMentionHandle,
   parseLabel,
 } from './protocol.mjs';
+import { detectRepoGitHubIdentity } from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -393,6 +394,7 @@ export async function checkGhAuth({
         transient: false,
         method: 'GITHUB_TOKEN',
         userLogin: login,
+        accounts: login ? [login] : [],
         summary: `Authenticated via GITHUB_TOKEN (${login || 'token'})`,
       };
     } catch (err) {
@@ -402,6 +404,7 @@ export async function checkGhAuth({
         transient: formatted.transient,
         method: 'GITHUB_TOKEN',
         userLogin: '',
+        accounts: [],
         summary: formatted.summary,
       };
     }
@@ -431,9 +434,13 @@ export async function checkGhAuth({
   }
 
   if (!authRes) {
-    const cachedLogin = db?.getKv?.('gh_auth_cache', null)?.userLogin || '';
+    const cachedAuth = db?.getKv?.('gh_auth_cache', null);
+    const cachedLogin = cachedAuth?.userLogin || '';
+    const cachedAccounts = Array.isArray(cachedAuth?.accounts) ? cachedAuth.accounts : [];
     const detailLogin = lastErrDetail.match(/account\s+([A-Za-z0-9_-]+)/i)?.[1] || '';
     const knownLogin = cachedLogin || detailLogin;
+    const knownAccounts =
+      cachedAccounts.length > 0 ? cachedAccounts : knownLogin ? [knownLogin] : [];
     const formatted = formatGhAuthError(lastErrDetail || 'gh auth status failed', {
       userLogin: knownLogin,
     });
@@ -442,6 +449,7 @@ export async function checkGhAuth({
       transient: formatted.transient,
       method: 'gh_cli',
       userLogin: formatted.transient ? knownLogin : '',
+      accounts: formatted.transient ? knownAccounts : [],
       summary: formatted.summary,
     };
   }
@@ -449,6 +457,24 @@ export async function checkGhAuth({
   const statusText = `${authRes?.stdout || ''}\n${authRes?.stderr || ''}`.trim();
   let userLogin = '';
   const blocks = statusText.split(/(?=Logged in to\s)/i);
+  const accounts = [];
+  const accountSeen = new Set();
+  const pushAccount = (raw) => {
+    const clean = String(raw || '').trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (accountSeen.has(lower)) return;
+    accountSeen.add(lower);
+    accounts.push(clean);
+  };
+  for (const block of blocks) {
+    for (const mAcc of block.matchAll(/account\s+([A-Za-z0-9_-]+)/gi)) {
+      pushAccount(mAcc[1]);
+    }
+  }
+  for (const mAcc of statusText.matchAll(/account\s+([A-Za-z0-9_-]+)/gi)) {
+    pushAccount(mAcc[1]);
+  }
   const activeBlock = blocks.find((b) => /Active account:\s*true/i.test(b));
   if (activeBlock) {
     const mActive = activeBlock.match(/account\s+([A-Za-z0-9_-]+)/i);
@@ -466,11 +492,13 @@ export async function checkGhAuth({
       // optional
     }
   }
+  pushAccount(userLogin);
   return {
     ok: true,
     transient: false,
     method: 'gh_cli',
     userLogin,
+    accounts,
     summary: statusText || `gh CLI logged in as ${userLogin || 'active account'}`,
   };
 }
@@ -503,6 +531,29 @@ function buildMentionHandles(project, selfLogin = '') {
     out.push(clean);
   }
   return out;
+}
+
+export function resolveProjectIdentity(
+  project,
+  auth = null,
+  { defaultAgentId = '', skipCache = false } = {}
+) {
+  const ghLogin = String(auth?.userLogin || '').trim();
+  const ghAccounts = Array.isArray(auth?.accounts) ? auth.accounts : [];
+  const ident = detectRepoGitHubIdentity(project?.cwd || '', {
+    ghLogin,
+    ghAccounts,
+    skipCache,
+  });
+  const effectiveAgentId = String(
+    project?.agentId || defaultAgentId || ident.login || ''
+  ).trim();
+  return {
+    login: ident.login,
+    source: ident.source,
+    gitLocalUserName: ident.gitLocalUserName,
+    effectiveAgentId,
+  };
 }
 
 function parseIssueNumberFromComment(comment, isPrFeed = false) {
@@ -737,6 +788,7 @@ export async function syncSessionDetail(
 ) {
   const sessionKey = buildSessionKey(project.repo, number);
   const isFirstDetailSync = !db.getKv(`detail_seeded:${sessionKey}`, null);
+  const effAgentId = String(project?.agentId || selfLogin || '').trim();
   const mentionHandles = buildMentionHandles(project, selfLogin);
 
   const comments = await fetchPaginatedDetail(
@@ -904,6 +956,16 @@ export async function syncSessionDetail(
     db.raw
       .prepare('UPDATE sessions SET is_draft = ?, is_merged = ? WHERE session_key = ?')
       .run(prDetail.draft ? 1 : 0, prDetail.merged || prDetail.merged_at ? 1 : 0, sessionKey);
+    if (Array.isArray(prDetail.assignees)) {
+      sessionPatch.assignees = prDetail.assignees
+        .map((a) => String(typeof a === 'string' ? a : a?.login || '').trim())
+        .filter(Boolean);
+    }
+    if (Array.isArray(prDetail.requested_reviewers)) {
+      sessionPatch.reviewers = prDetail.requested_reviewers
+        .map((r) => String(typeof r === 'string' ? r : r?.login || '').trim())
+        .filter(Boolean);
+    }
   }
 
   if (Object.keys(sessionPatch).length > 0) {
@@ -955,7 +1017,7 @@ export async function syncSessionDetail(
       if (Array.isArray(ev.wake_markers) && ev.wake_markers.length > 0) {
         let wakeMatched = false;
         for (const m of ev.wake_markers) {
-          if (m.id === project.agentId || project.prInboxNumber === number) {
+          if ((effAgentId && m.id === effAgentId) || project.prInboxNumber === number) {
             wakeMatched = true;
             triggers.push({
               eventKey: `wake:${project.repo}#${number}:${m.id}:${m.delivery}`,
@@ -1308,6 +1370,7 @@ export async function syncProject(
 
   const sessionRecords = [];
   const labelMatches = [];
+  const effAgentId = String(project?.agentId || selfLogin || '').trim();
   const assigneeTargets = [];
   const assigneeTargetSet = new Set();
   for (const candidate of [selfLogin, project.agentId]) {
@@ -1352,10 +1415,38 @@ export async function syncProject(
     let pendingWakeup = prev?.pending_wakeup || false;
     let pendingAction = prev?.pending_action || '';
 
+    const rawAssignees = [];
+    if (Array.isArray(it.assignees)) {
+      rawAssignees.push(...it.assignees);
+    }
+    if (it.assignee) {
+      rawAssignees.push(it.assignee);
+    }
+    const itemAssignees = [];
+    const seenAssignees = new Set();
+    for (const a of rawAssignees) {
+      const login = String(typeof a === 'string' ? a : a?.login || '').trim();
+      if (!login) continue;
+      const lower = login.toLowerCase();
+      if (seenAssignees.has(lower)) continue;
+      seenAssignees.add(lower);
+      itemAssignees.push(login);
+    }
+
+    const itemReviewers = Array.isArray(it.requested_reviewers)
+      ? Array.from(
+          new Set(
+            it.requested_reviewers
+              .map((r) => String(typeof r === 'string' ? r : r?.login || '').trim())
+              .filter(Boolean)
+          )
+        )
+      : undefined;
+
     if (it.state === 'open') {
       for (const l of labels) {
         const parsed = parseLabel(l.name, project.customLabelMappings);
-        if (parsed && (parsed.id === project.agentId || parsed.id === '*')) {
+        if (parsed && ((effAgentId && parsed.id === effAgentId) || parsed.id === '*')) {
           labelMatches.push({
             stateKey: buildLabelStateKey(project.repo, number, parsed.action),
             sessionKey,
@@ -1372,19 +1463,9 @@ export async function syncProject(
         }
       }
       if (project.watchAssignees && assigneeTargets.length > 0) {
-        const rawAssignees = [];
-        if (Array.isArray(it.assignees)) {
-          rawAssignees.push(...it.assignees);
-        }
-        if (it.assignee) {
-          rawAssignees.push(it.assignee);
-        }
-        const rawLogins = rawAssignees
-          .map((a) => String(typeof a === 'string' ? a : a?.login || '').trim())
-          .filter(Boolean);
         let matchedAssignee = '';
         for (const targetLower of assigneeTargets) {
-          const hit = rawLogins.find((l) => l.toLowerCase() === targetLower);
+          const hit = itemAssignees.find((l) => l.toLowerCase() === targetLower);
           if (hit) {
             matchedAssignee = hit;
             break;
@@ -1431,6 +1512,8 @@ export async function syncProject(
       author_login: it.user?.login || '',
       html_url: it.html_url || '',
       labels,
+      assignees: itemAssignees,
+      ...(itemReviewers ? { reviewers: itemReviewers } : {}),
       last_actor: prev?.last_actor || it.user?.login || '',
       last_preview: previewText,
       last_event_at: updatedMs,
@@ -1742,7 +1825,7 @@ export async function maintainProjectHeartbeat(
   db,
   project,
   openMatchedCount = 0,
-  { host = os.hostname(), force = false, clientOpts = {} } = {}
+  { host = os.hostname(), force = false, selfLogin = '', clientOpts = {} } = {}
 ) {
   if (!project?.heartbeatEnabled || !project?.heartbeatIssue) {
     return { updated: false, reason: 'heartbeat_disabled' };
@@ -1761,7 +1844,8 @@ export async function maintainProjectHeartbeat(
   }
 
   const at = new Date().toISOString();
-  const body = heartbeatBody(project.agentId, { at, open: openMatchedCount, host });
+  const hbAgentId = String(project.agentId || selfLogin || 'agent').trim() || 'agent';
+  const body = heartbeatBody(hbAgentId, { at, open: openMatchedCount, host });
   if (body.includes('【') || body.includes('】')) {
     throw new Error('Heartbeat body must never contain 【 or 】');
   }

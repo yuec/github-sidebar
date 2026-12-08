@@ -197,9 +197,6 @@ export function getSpeakerVisual(name = '', { isBot = false } = {}) {
   if (clean.includes('评审') || lower.includes('review')) {
     return { tone: 'amber', monogram: '评' };
   }
-  if (lower.includes('yuec')) {
-    return { tone: 'emerald', monogram: 'Y' };
-  }
 
   let hash = 0;
   for (let i = 0; i < lower.length; i += 1) {

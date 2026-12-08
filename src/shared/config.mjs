@@ -67,7 +67,7 @@ function normalizeRepoList(raw) {
 export function normalizeProject(raw = {}, fallbackId = '') {
   const src = raw && typeof raw === 'object' ? raw : {};
   const repo = normalizeRepoSlug(src.repo || '');
-  const agentId = String(src.agentId || 'yuec-ai').trim() || 'yuec-ai';
+  const agentId = String(src.agentId ?? '').trim();
   const defaultId = repo
     ? repo.replace(/[^A-Za-z0-9_-]+/g, '-').toLowerCase()
     : `proj-${Date.now()}`;
@@ -120,7 +120,7 @@ export function normalizeConfig(raw) {
   const seenIds = new Set();
   for (const p of projects) {
     if (seenIds.has(p.id)) {
-      p.id = `${p.id}--${p.agentId}`.toLowerCase();
+      p.id = `${p.id}--${p.agentId || seenIds.size + 1}`.toLowerCase();
     }
     seenIds.add(p.id);
   }
@@ -236,12 +236,15 @@ export function upsertProjectConfig(projectInput, { preserveDemoOnAuto = false }
   const projects = [...current.projects];
   const isAuto = Boolean(projectInput?.autoDetected);
   const repoLower = normalized.repo.toLowerCase();
+  const sameRepoCount = projects.filter((p) => p.repo.toLowerCase() === repoLower).length;
   const idx = isAuto
     ? projects.findIndex((p) => p.repo.toLowerCase() === repoLower || p.id === normalized.id)
     : projects.findIndex(
         (p) =>
           p.id === normalized.id ||
-          (p.repo.toLowerCase() === repoLower && p.agentId === normalized.agentId)
+          (p.repo.toLowerCase() === repoLower &&
+            (p.agentId === normalized.agentId ||
+              (!projectInput?.id && normalized.agentId === '' && sameRepoCount === 1)))
       );
 
   if (idx >= 0) {

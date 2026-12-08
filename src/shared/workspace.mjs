@@ -33,6 +33,155 @@ export function isSafeScanDir(dirPath) {
   }
 }
 
+const REPO_IDENTITY_CACHE = new Map();
+const REPO_IDENTITY_TTL_MS = 30_000;
+const RESERVED_GIT_USERS = new Set([
+  'git',
+  'x-access-token',
+  'oauth2',
+  'token',
+  'github',
+  'unknown',
+]);
+
+export function isValidGitHubLogin(raw = '') {
+  const clean = String(raw || '').trim().replace(/^@/, '');
+  if (!clean) return false;
+  if (RESERVED_GIT_USERS.has(clean.toLowerCase())) return false;
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(clean);
+}
+
+export function parseGitHubNoreplyLogin(email = '') {
+  const m = String(email || '')
+    .trim()
+    .match(/^(?:\d+\+)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)@users\.noreply\.github\.com$/i);
+  if (!m) return '';
+  return isValidGitHubLogin(m[1]) ? m[1] : '';
+}
+
+export function parseHttpsRemoteUsername(url = '') {
+  const raw = String(url || '').trim();
+  if (!raw || !/^https?:\/\//i.test(raw)) return '';
+  try {
+    const u = new URL(raw);
+    const host = String(u.hostname || '').toLowerCase();
+    if (host !== 'github.com' && !host.endsWith('.github.com')) return '';
+    const user = decodeURIComponent(u.username || '').trim();
+    return isValidGitHubLogin(user) ? user : '';
+  } catch {
+    return '';
+  }
+}
+
+export function detectRepoGitHubIdentity(
+  cwd,
+  { ghLogin = '', ghAccounts = [], skipCache = false } = {}
+) {
+  const dir = String(cwd || '').trim();
+  const cleanGh = isValidGitHubLogin(ghLogin) ? String(ghLogin).trim().replace(/^@/, '') : '';
+  const ghAccountMap = new Map();
+  for (const acc of [...(Array.isArray(ghAccounts) ? ghAccounts : []), cleanGh]) {
+    const clean = String(acc || '').trim().replace(/^@/, '');
+    if (!isValidGitHubLogin(clean)) continue;
+    const lower = clean.toLowerCase();
+    if (!ghAccountMap.has(lower)) {
+      ghAccountMap.set(lower, clean);
+    }
+  }
+  const cacheKey = `${dir}|${cleanGh.toLowerCase()}|${Array.from(ghAccountMap.keys()).join(',')}`;
+  if (!skipCache) {
+    const cached = REPO_IDENTITY_CACHE.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+  }
+
+  let hasDir = false;
+  if (dir) {
+    try {
+      hasDir = fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+    } catch {
+      hasDir = false;
+    }
+  }
+
+  const readGitCfg = (args) => {
+    if (!hasDir) return '';
+    try {
+      return execFileSync('git', ['-C', dir, 'config', ...args], {
+        timeout: 1500,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      return '';
+    }
+  };
+
+  const localGithubUser = readGitCfg(['--local', '--get', 'github.user']);
+  const localEmail = readGitCfg(['--local', '--get', 'user.email']);
+  const remoteUrl = readGitCfg(['--get', 'remote.origin.url']);
+  const localUserName = readGitCfg(['--local', '--get', 'user.name']);
+  const gitLocalUserName = isValidGitHubLogin(localUserName)
+    ? localUserName.trim().replace(/^@/, '')
+    : '';
+
+  let login = '';
+  let source = 'none';
+
+  const localNoreply = parseGitHubNoreplyLogin(localEmail);
+  const remoteUser = parseHttpsRemoteUsername(remoteUrl);
+
+  if (isValidGitHubLogin(localGithubUser)) {
+    login = localGithubUser.trim().replace(/^@/, '');
+    source = 'git_local_github_user';
+  } else if (localNoreply) {
+    login = localNoreply;
+    source = 'git_local_noreply';
+  } else if (remoteUser) {
+    login = remoteUser;
+    source = 'git_remote_user';
+  } else if (gitLocalUserName && ghAccountMap.has(gitLocalUserName.toLowerCase())) {
+    login = ghAccountMap.get(gitLocalUserName.toLowerCase());
+    source = 'git_local_matched_gh';
+  } else if (cleanGh) {
+    login = cleanGh;
+    source = 'gh_cli';
+  } else {
+    const anyGithubUser = readGitCfg(['--get', 'github.user']);
+    const anyEmail = readGitCfg(['--get', 'user.email']);
+    const anyNoreply = parseGitHubNoreplyLogin(anyEmail);
+    const anyUserName = readGitCfg(['--get', 'user.name']);
+    if (isValidGitHubLogin(anyGithubUser)) {
+      login = anyGithubUser.trim().replace(/^@/, '');
+      source = 'git_github_user';
+    } else if (anyNoreply) {
+      login = anyNoreply;
+      source = 'git_noreply';
+    } else if (gitLocalUserName) {
+      login = gitLocalUserName;
+      source = 'git_local_user_name';
+    } else if (isValidGitHubLogin(anyUserName)) {
+      login = anyUserName.trim().replace(/^@/, '');
+      source = 'git_user_name';
+    }
+  }
+
+  const value = {
+    login,
+    source,
+    gitLocalUserName,
+  };
+  if (!skipCache) {
+    if (REPO_IDENTITY_CACHE.size > 200) REPO_IDENTITY_CACHE.clear();
+    REPO_IDENTITY_CACHE.set(cacheKey, {
+      value,
+      expiresAt: Date.now() + REPO_IDENTITY_TTL_MS,
+    });
+  }
+  return value;
+}
+
 function runReadOnlyGit(dir, args) {
   return execFileSync('git', ['-C', dir, ...args], {
     encoding: 'utf8',
@@ -264,8 +413,7 @@ export function ensureWorkspaceProjectsRegistered(
     const dismissedSet = new Set(
       (cfg.dismissedAutoRepos || []).map((r) => String(r).toLowerCase())
     );
-    const cachedAuth = db?.getKv('gh_auth_cache', null);
-    const fallbackAgentId = cfg.defaultAgentId || cachedAuth?.userLogin || 'yuec-ai';
+    const fallbackAgentId = String(cfg.defaultAgentId || '').trim();
 
     for (const det of detectedRepos) {
       const repoLower = det.repo.toLowerCase();

@@ -3873,3 +3873,404 @@ test('full-text search covers s.body, t.body, authors, multi-term AND, LIKE esca
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('per-repo git/gh login auto-sync resolves multi-account identity dynamically and removes hardcoded handles', async () => {
+  const tmpData = makeTempDir('gw-repo-auth-sync-');
+  const tmpRepos = makeTempDir('gw-repo-gitcfg-');
+  const prevGlobalGitCfg = process.env.GIT_CONFIG_GLOBAL;
+  const prevNoSysGitCfg = process.env.GIT_CONFIG_NOSYSTEM;
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+
+  const {
+    isValidGitHubLogin,
+    parseGitHubNoreplyLogin,
+    parseHttpsRemoteUsername,
+    detectRepoGitHubIdentity,
+  } = await import('../src/shared/workspace.mjs');
+  const { checkGhAuth } = await import('../src/shared/github-client.mjs');
+  const { normalizeProject, upsertProjectConfig } = await import('../src/shared/config.mjs');
+
+  try {
+    // 1. Validation & parser unit checks
+    assert.equal(isValidGitHubLogin('alice-dev'), true);
+    assert.equal(isValidGitHubLogin('@bob99'), true);
+    assert.equal(isValidGitHubLogin('Alice Smith'), false);
+    assert.equal(isValidGitHubLogin('git'), false);
+    assert.equal(isValidGitHubLogin('x-access-token'), false);
+    assert.equal(isValidGitHubLogin('alice@example.com'), false);
+    assert.equal(isValidGitHubLogin(''), false);
+
+    assert.equal(
+      parseGitHubNoreplyLogin('123456+alice-dev@users.noreply.github.com'),
+      'alice-dev'
+    );
+    assert.equal(parseGitHubNoreplyLogin('bob@users.noreply.github.com'), 'bob');
+    assert.equal(parseGitHubNoreplyLogin('dev@company.com'), '');
+
+    assert.equal(
+      parseHttpsRemoteUsername('https://bob-work@github.com/acme/alpha.git'),
+      'bob-work'
+    );
+    assert.equal(
+      parseHttpsRemoteUsername('https://x-access-token@github.com/acme/alpha.git'),
+      ''
+    );
+    assert.equal(parseHttpsRemoteUsername('git@github.com:acme/alpha.git'), '');
+
+    // 2. Real git repos priority check
+    const initRepo = (name, cfgCmds = []) => {
+      const dir = path.join(tmpRepos, name);
+      fs.mkdirSync(dir, { recursive: true });
+      execFileSync('git', ['-C', dir, 'init'], { stdio: 'ignore' });
+      for (const args of cfgCmds) {
+        execFileSync('git', ['-C', dir, 'config', ...args], { stdio: 'ignore' });
+      }
+      return dir;
+    };
+
+    const r1 = initRepo('r1', [
+      ['--local', 'github.user', 'work-dev'],
+      ['--local', 'user.email', '99+other@users.noreply.github.com'],
+    ]);
+    const i1 = detectRepoGitHubIdentity(r1, {
+      ghLogin: 'personal-acc',
+      ghAccounts: ['personal-acc', 'work-dev'],
+      skipCache: true,
+    });
+    assert.equal(i1.login, 'work-dev');
+    assert.equal(i1.source, 'git_local_github_user');
+
+    const r2 = initRepo('r2', [
+      ['--local', 'user.email', '42+alice-bot@users.noreply.github.com'],
+      ['--local', 'user.name', 'Alice Smith'],
+    ]);
+    const i2 = detectRepoGitHubIdentity(r2, { ghLogin: 'fallback-gh', skipCache: true });
+    assert.equal(i2.login, 'alice-bot');
+    assert.equal(i2.source, 'git_local_noreply');
+
+    const r3 = initRepo('r3', [['--local', 'user.name', 'WorkDev']]);
+    const i3 = detectRepoGitHubIdentity(r3, {
+      ghLogin: 'personal-acc',
+      ghAccounts: ['personal-acc', 'workdev'],
+      skipCache: true,
+    });
+    assert.equal(i3.login, 'workdev');
+    assert.equal(i3.source, 'git_local_matched_gh');
+
+    const r4 = initRepo('r4', [['--local', 'user.name', 'Alice Smith']]);
+    const i4 = detectRepoGitHubIdentity(r4, { ghLogin: 'personal-acc', skipCache: true });
+    assert.equal(i4.login, 'personal-acc');
+    assert.equal(i4.source, 'gh_cli');
+    assert.equal(i4.gitLocalUserName, '');
+
+    const r5 = initRepo('r5', [['--local', 'user.name', 'bob-local']]);
+    const i5 = detectRepoGitHubIdentity(r5, { ghLogin: '', skipCache: true });
+    assert.equal(i5.login, 'bob-local');
+    assert.equal(i5.source, 'git_local_user_name');
+
+    // 3. Config defaults allow empty agentId & clearing back to auto-sync
+    const norm = normalizeProject({ repo: 'acme/alpha' });
+    assert.equal(norm.agentId, '');
+    upsertProjectConfig({ repo: 'acme/alpha', agentId: 'old-bot' });
+    const cleared = upsertProjectConfig({ repo: 'acme/alpha', agentId: '' });
+    assert.equal(cleared.project.agentId, '');
+
+    // 4. Multi-account checkGhAuth returns accounts[] alongside active userLogin
+    const multiAuth = await checkGhAuth({
+      runnerFn: async () => ({
+        stdout: [
+          'github.com',
+          '  ✓ Logged in to github.com account work-dev (keyring)',
+          '  - Active account: false',
+          '  ✓ Logged in to github.com account alice (keyring)',
+          '  - Active account: true',
+        ].join('\n'),
+        stderr: '',
+      }),
+    });
+    assert.equal(multiAuth.ok, true);
+    assert.equal(multiAuth.userLogin, 'alice');
+    assert.deepEqual(multiAuth.accounts, ['work-dev', 'alice']);
+
+    // 5. Verify zero hardcoded personal handles remain in runtime/UI sources
+    for (const rel of [
+      'src/shared/config.mjs',
+      'src/shared/workspace.mjs',
+      'src/shared/protocol.mjs',
+      'src/server/mcp-server.mjs',
+      'src/ui/components/settings-sheet.tsx',
+      'src/ui/message-parser.mjs',
+    ]) {
+      const txt = fs.readFileSync(path.join(PLUGIN_ROOT, rel), 'utf8');
+      assert.ok(!txt.toLowerCase().includes('yuec'), `${rel} still contains hardcoded yuec`);
+    }
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+    assert.ok(distHtml.includes('gw-account-sync-badge'));
+    assert.ok(!distHtml.includes('\u00b7'));
+  } finally {
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    if (prevGlobalGitCfg === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = prevGlobalGitCfg;
+    if (prevNoSysGitCfg === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+    else process.env.GIT_CONFIG_NOSYSTEM = prevNoSysGitCfg;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpRepos, { recursive: true, force: true });
+  }
+});
+
+test('default account-related filtering marks assignees/reviewers/mentions/labels accurately and fails open without login', async () => {
+  const tmpData = makeTempDir('gw-only-mine-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase, labelMatchesAnyHandle } = await import('../src/shared/db.mjs');
+  const { saveConfig, upsertProjectConfig } = await import('../src/shared/config.mjs');
+  const db = openDatabase();
+  let mcpChild = null;
+
+  try {
+    assert.equal(labelMatchesAnyHandle('负责人:alice', ['alice']), true);
+    assert.equal(labelMatchesAnyHandle('叫醒:alice', ['alice']), true);
+    assert.equal(labelMatchesAnyHandle('alice', ['alice']), true);
+    assert.equal(labelMatchesAnyHandle('负责人:bob', ['alice']), false);
+    assert.equal(labelMatchesAnyHandle('bug', ['alice']), false);
+    assert.equal(labelMatchesAnyHandle('alice2', ['alice']), false);
+
+    saveConfig({ demoMode: false, demoCleared: true, wakeupEnabled: false });
+    const { project } = upsertProjectConfig({
+      id: 'proj-alpha',
+      repo: 'acme/alpha',
+      alias: 'alpha',
+      agentId: '',
+    });
+
+    db.upsertSessions([
+      {
+        session_key: 'acme/alpha#1',
+        project_id: project.id,
+        repo: 'acme/alpha',
+        number: 1,
+        kind: 'issue',
+        title: 'Created by alice',
+        body: 'Authored directly',
+        state: 'open',
+        author_login: 'alice',
+        assignees: ['bob'],
+        last_event_at: 9000,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/alpha#2',
+        project_id: project.id,
+        repo: 'acme/alpha',
+        number: 2,
+        kind: 'issue',
+        title: 'Assigned to alice',
+        body: 'Teammate authored',
+        state: 'open',
+        author_login: 'bob',
+        assignees: ['alice'],
+        last_event_at: 8000,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/alpha#3',
+        project_id: project.id,
+        repo: 'acme/alpha',
+        number: 3,
+        kind: 'pr',
+        title: 'PR requesting alice review',
+        body: 'Teammate PR',
+        state: 'open',
+        author_login: 'bob',
+        reviewers: ['alice'],
+        last_event_at: 7000,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/alpha#4',
+        project_id: project.id,
+        repo: 'acme/alpha',
+        number: 4,
+        kind: 'issue',
+        title: 'Timeline @mention for alice',
+        body: 'No direct metadata match',
+        state: 'open',
+        author_login: 'bob',
+        last_event_at: 6000,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/alpha#5',
+        project_id: project.id,
+        repo: 'acme/alpha',
+        number: 5,
+        kind: 'issue',
+        title: 'Labeled for alice',
+        body: 'Label match only',
+        state: 'open',
+        author_login: 'bob',
+        labels: [{ name: '负责人:alice' }],
+        last_event_at: 5000,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/alpha#6',
+        project_id: project.id,
+        repo: 'acme/alpha',
+        number: 6,
+        kind: 'pr',
+        title: 'Unrelated teammate PR with CI failure',
+        body: 'No relation to alice',
+        state: 'open',
+        author_login: 'bob',
+        assignees: ['carol'],
+        reviewers: ['dave'],
+        pending_wakeup: true,
+        pending_action: 'CI 失败',
+        last_event_at: 4000,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/alpha#7',
+        project_id: project.id,
+        repo: 'acme/alpha',
+        number: 7,
+        kind: 'issue',
+        title: 'Unrelated teammate Issue',
+        body: 'Completely unrelated',
+        state: 'open',
+        author_login: 'bob',
+        last_event_at: 3000,
+        source: 'github',
+      },
+    ]);
+
+    db.upsertTimelineEvents('acme/alpha#4', [
+      {
+        event_uid: 'c-mention-alice',
+        event_type: 'comment',
+        author_login: 'bob',
+        body: 'cc @alice please take a look',
+        created_at_ms: 6100,
+      },
+    ]);
+
+    // Verify partial upsert omitting assignees preserves ['alice'], and explicit [] clears it
+    db.upsertSessions([
+      {
+        session_key: 'acme/alpha#2',
+        project_id: project.id,
+        repo: 'acme/alpha',
+        number: 2,
+        kind: 'issue',
+        title: 'Assigned to alice (updated)',
+        state: 'open',
+        last_event_at: 8100,
+        source: 'github',
+      },
+    ]);
+    assert.deepEqual(db.getSession('acme/alpha#2')?.assignees, ['alice']);
+    db.upsertSessions([
+      {
+        session_key: 'acme/alpha#1',
+        project_id: project.id,
+        repo: 'acme/alpha',
+        number: 1,
+        kind: 'issue',
+        title: 'Created by alice',
+        state: 'open',
+        assignees: [],
+        last_event_at: 9000,
+        source: 'github',
+      },
+    ]);
+    assert.deepEqual(db.getSession('acme/alpha#1')?.assignees, []);
+
+    const projWithLogin = [{ ...project, resolvedLogin: 'alice' }];
+    const annotated = db.annotateSessionsRelation(db.listSessions(), projWithLogin, {
+      ghLogin: 'alice',
+    });
+    const relByNum = Object.fromEntries(annotated.map((s) => [s.number, s.related_to_me]));
+    assert.deepEqual(relByNum, {
+      1: true,
+      2: true,
+      3: true,
+      4: true,
+      5: true,
+      6: false,
+      7: false,
+    });
+
+    // Fail-open when no account login is detected
+    const failOpen = db.annotateSessionsRelation(db.listSessions(), [project], { ghLogin: '' });
+    assert.ok(failOpen.every((s) => s.related_to_me === true));
+
+    // Cache active gh user for MCP stdio test
+    db.setKv('gh_auth_cache', { ok: true, userLogin: 'alice', accounts: ['alice'] });
+
+    const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+    mcpChild = spawn(process.execPath, [serverPath], {
+      env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const rpc = createJsonRpcClient(mcpChild);
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: 'gw-only-mine-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const allRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_list_sessions',
+      arguments: { limit: 50 },
+    });
+    assert.equal(allRes.structuredContent.sessions.length, 7);
+    assert.equal(
+      allRes.structuredContent.sessions.find((s) => s.number === 7)?.related_to_me,
+      false
+    );
+
+    const mineRes = await rpc.request('tools/call', {
+      name: 'gh_wakeup_list_sessions',
+      arguments: { onlyMine: true, limit: 50 },
+    });
+    assert.deepEqual(
+      mineRes.structuredContent.sessions.map((s) => s.number),
+      [1, 2, 3, 4, 5]
+    );
+
+    const searchRes = await rpc.request('tools/call', {
+      name: 'app_search_sessions',
+      arguments: { query: 'unrelated', limit: 50 },
+    });
+    assert.equal(searchRes.structuredContent.sessions.length, 2);
+    assert.ok(searchRes.structuredContent.sessions.every((s) => s.related_to_me === false));
+
+    const appSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'src', 'ui', 'App.tsx'), 'utf8');
+    const sidebarSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'session-sidebar.tsx'),
+      'utf8'
+    );
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+    assert.ok(appSrc.includes('const [onlyMine, setOnlyMine] = React.useState(true);'));
+    assert.ok(sidebarSrc.includes('与我相关'));
+    assert.ok(sidebarSrc.includes('看全部'));
+    assert.ok(sidebarSrc.includes('仅看我的'));
+    assert.ok(distHtml.includes('gw-only-mine-bar'));
+    assert.ok(distHtml.includes('gw-only-mine-toggle'));
+    assert.ok(!distHtml.includes('\u00b7'));
+  } finally {
+    if (mcpChild && !mcpChild.killed) {
+      mcpChild.kill('SIGTERM');
+    }
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

@@ -203,12 +203,12 @@ export function parseAgentApiConversationId(stdout = '') {
 }
 
 export function getWorkflowYamlTemplate({
-  agentId = 'yuec-ai',
+  agentId = 'your-agent',
   defaultReviewer = 'reviewer-ai',
   prInboxNumber = '',
   watchWorkflow = true,
 } = {}) {
-  const cleanAgent = String(agentId || 'yuec-ai').trim() || 'yuec-ai';
+  const cleanAgent = String(agentId || 'your-agent').trim() || 'your-agent';
   const cleanReviewer = String(defaultReviewer || '').trim();
   const inboxNum = Number(prInboxNumber) > 0 ? Number(prInboxNumber) : null;
 

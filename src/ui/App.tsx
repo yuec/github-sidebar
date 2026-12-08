@@ -70,7 +70,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.11';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.12';
 
 function compareSemver(a: string, b: string): number {
   const pa = String(a || '')
@@ -143,6 +143,7 @@ export default function WakeupApp() {
   const [searchingSidebar, setSearchingSidebar] = React.useState(false);
   const searchReqSeqRef = React.useRef(0);
   const [repoScope, setRepoScope] = React.useState<string>('auto');
+  const [onlyMine, setOnlyMine] = React.useState(true);
   const [filterChip, setFilterChip] = React.useState<'all' | 'pending' | 'unread'>('all');
   const [typeFilter, setTypeFilter] = React.useState<'all' | 'pr' | 'issue' | 'closed'>('all');
 
@@ -805,13 +806,63 @@ export default function WakeupApp() {
     workspaceSource,
   ]);
 
-  const visibleActiveSession = React.useMemo(
+  const primaryScopedProject = React.useMemo(
     () =>
-      activeSession && scopedProjects.length > 0 && scopedProjectIds.has(activeSession.project_id)
-        ? activeSession
-        : null,
-    [activeSession, scopedProjects.length, scopedProjectIds]
+      scopedProjects.length === 1
+        ? scopedProjects[0]
+        : scopedProjects.find((p) => p.isCurrentWorkspace) || scopedProjects[0] || null,
+    [scopedProjects]
   );
+
+  const resolvedAccountHandles = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const p of scopedProjects) {
+      for (const candidate of [
+        p.resolvedLogin || ghAuth?.userLogin || '',
+        p.agentId || '',
+        config?.defaultAgentId || '',
+      ]) {
+        const clean = String(candidate || '').trim().replace(/^@/, '');
+        if (clean) set.add(clean);
+      }
+    }
+    return Array.from(set);
+  }, [config?.defaultAgentId, ghAuth?.userLogin, scopedProjects]);
+
+  const hasResolvedAccount = !isDemoActive && resolvedAccountHandles.length > 0;
+  const primaryResolvedHandle = primaryScopedProject
+    ? String(
+        primaryScopedProject.resolvedLogin ||
+          ghAuth?.userLogin ||
+          primaryScopedProject.agentId ||
+          config?.defaultAgentId ||
+          ''
+      )
+        .trim()
+        .replace(/^@/, '')
+    : String(ghAuth?.userLogin || config?.defaultAgentId || '')
+        .trim()
+        .replace(/^@/, '');
+  const resolvedAccountLabel = primaryResolvedHandle ? `@${primaryResolvedHandle}` : '';
+  const effectiveOnlyMine = Boolean(onlyMine && hasResolvedAccount);
+  const hasRepoSessionsInScope = React.useMemo(
+    () => sessions.some((s) => scopedProjectIds.has(s.project_id)),
+    [scopedProjectIds, sessions]
+  );
+
+  const visibleActiveSession = React.useMemo(() => {
+    if (
+      !activeSession ||
+      scopedProjects.length === 0 ||
+      !scopedProjectIds.has(activeSession.project_id)
+    ) {
+      return null;
+    }
+    if (effectiveOnlyMine && activeSession.related_to_me === false) {
+      return null;
+    }
+    return activeSession;
+  }, [activeSession, effectiveOnlyMine, scopedProjects.length, scopedProjectIds]);
 
   const allSourceSessions = React.useMemo(() => {
     const q = searchQuery.trim();
@@ -844,6 +895,7 @@ export default function WakeupApp() {
 
   const filteredSessions = React.useMemo(() => {
     return allSourceSessions.filter((s) => {
+      if (effectiveOnlyMine && s.related_to_me === false) return false;
       if (filterChip === 'pending' && !(s.pending_wakeup && s.state === 'open')) return false;
       if (filterChip === 'unread' && !(s.unread_count > 0)) return false;
       if (typeFilter === 'pr' && s.kind !== 'pr') return false;
@@ -851,7 +903,7 @@ export default function WakeupApp() {
       if (typeFilter === 'closed' && s.state !== 'closed') return false;
       return true;
     });
-  }, [allSourceSessions, filterChip, typeFilter]);
+  }, [allSourceSessions, effectiveOnlyMine, filterChip, typeFilter]);
 
   const activeProject = React.useMemo(
     () =>
@@ -879,7 +931,11 @@ export default function WakeupApp() {
     const openParsed = parseMessageIdentity({
       authorLogin: visibleActiveSession.author_login || 'author',
       body: visibleActiveSession.body || '',
-      projectAgentId: activeProject?.agentId || '',
+      projectAgentId:
+        activeProject?.agentId ||
+        activeProject?.effectiveAgentId ||
+        activeProject?.resolvedLogin ||
+        '',
     });
 
     const participantMap = new Map<string, string>();
@@ -903,7 +959,11 @@ export default function WakeupApp() {
         isBot: Boolean(ev.is_bot),
         isSelf: Boolean(ev.is_self),
         body: ev.body || '',
-        projectAgentId: activeProject?.agentId || '',
+        projectAgentId:
+          activeProject?.agentId ||
+          activeProject?.effectiveAgentId ||
+          activeProject?.resolvedLogin ||
+          '',
       });
       if (parsed.isBotMessage) {
         botCount += 1;
@@ -920,7 +980,13 @@ export default function WakeupApp() {
       .map(([name, tone]) => ({ name, tone }));
 
     return { openParsed, items, botCount, participants };
-  }, [activeProject?.agentId, visibleActiveSession, timeline]);
+  }, [
+    activeProject?.agentId,
+    activeProject?.effectiveAgentId,
+    activeProject?.resolvedLogin,
+    visibleActiveSession,
+    timeline,
+  ]);
 
   const collapseCommentsRef = React.useRef(config?.collapseBotNoise !== false);
   collapseCommentsRef.current = config?.collapseBotNoise !== false;
@@ -1108,20 +1174,23 @@ export default function WakeupApp() {
   );
 
   React.useEffect(() => {
-    const scopeSig = `${repoScope}:${scopedProjects.map((p) => p.id).join(',')}`;
+    const scopeSig = `${repoScope}:${scopedProjects.map((p) => p.id).join(',')}:${effectiveOnlyMine ? 'mine' : 'all'}`;
     if (visibleActiveSession) {
       autoSelectScopeRef.current = '';
       return;
     }
     if (bootPhase !== 'ready' || loadingSession || scopedProjects.length === 0) return;
     if (autoSelectScopeRef.current === scopeSig) return;
-    const firstInScope = sessions.find((s) => scopedProjectIds.has(s.project_id));
+    const firstInScope = sessions.find(
+      (s) => scopedProjectIds.has(s.project_id) && (!effectiveOnlyMine || s.related_to_me !== false)
+    );
     if (firstInScope) {
       autoSelectScopeRef.current = scopeSig;
       void handleSelectSession(firstInScope.session_key);
     }
   }, [
     bootPhase,
+    effectiveOnlyMine,
     handleSelectSession,
     loadingSession,
     repoScope,
@@ -1856,6 +1925,10 @@ export default function WakeupApp() {
             onTypeFilterChange={setTypeFilter}
             hasLegacyWakeAgents={hasLegacyWakeAgents}
             legacyWakeAgentIds={legacyWakeAgentIds}
+            onlyMine={onlyMine}
+            onToggleOnlyMine={setOnlyMine}
+            resolvedAccountLabel={resolvedAccountLabel}
+            hasResolvedAccount={hasResolvedAccount}
             onSelectSession={handleSelectSession}
             onSyncProject={handleSyncProject}
             onMarkAllRead={(proj) => void handleMarkAllRead(proj ?? null)}
@@ -1958,14 +2031,27 @@ export default function WakeupApp() {
                         <GitBranch />
                       </EmptyMedia>
                       <EmptyTitle>
-                        {scopedProjects[0].alias || scopedProjects[0].repo} 暂无 Issue / PR
+                        {effectiveOnlyMine && hasRepoSessionsInScope
+                          ? `${scopedProjects[0].alias || scopedProjects[0].repo} 暂无与 ${resolvedAccountLabel || '当前账号'} 相关的 Issue / PR`
+                          : `${scopedProjects[0].alias || scopedProjects[0].repo} 暂无 Issue / PR`}
                       </EmptyTitle>
                       <EmptyDescription className="text-xs">
-                        该仓库尚未同步到 Issue 或 Pull Request（不会混入其他仓库的会话）。
+                        {effectiveOnlyMine && hasRepoSessionsInScope
+                          ? '当前默认仅展示与登录账号相关的条目；可点击下方按钮查看本仓库全部成员条目。'
+                          : '该仓库尚未同步到 Issue 或 Pull Request（不会混入其他仓库的会话）。'}
                       </EmptyDescription>
                     </EmptyHeader>
                     <EmptyContent>
                       <div className="flex flex-wrap items-center justify-center gap-2">
+                        {effectiveOnlyMine && hasRepoSessionsInScope && (
+                          <Button
+                            variant="default"
+                            size="sm"
+                            onClick={() => setOnlyMine(false)}
+                          >
+                            查看仓库全部条目
+                          </Button>
+                        )}
                         <Button
                           variant="outline"
                           size="sm"
@@ -1992,24 +2078,39 @@ export default function WakeupApp() {
                       <EmptyMedia variant="icon">
                         <MessageSquareDashed />
                       </EmptyMedia>
-                      <EmptyTitle>选择一个 Issue 或 Pull Request</EmptyTitle>
+                      <EmptyTitle>
+                        {effectiveOnlyMine && hasRepoSessionsInScope
+                          ? `暂无与 ${resolvedAccountLabel || '当前账号'} 相关的条目`
+                          : '选择一个 Issue 或 Pull Request'}
+                      </EmptyTitle>
                       <EmptyDescription className="text-xs">
-                        在左侧列表查看最近动态，或添加当前工作区的 GitHub 仓库开始同步。
+                        {effectiveOnlyMine && hasRepoSessionsInScope
+                          ? '当前默认仅展示与登录账号相关的条目，可切换为查看全部成员动态。'
+                          : '在左侧列表查看最近动态，或添加当前工作区的 GitHub 仓库开始同步。'}
                       </EmptyDescription>
                     </EmptyHeader>
-                    {!isDemoActive && (!config?.projects || config.projects.length === 0) && (
+                    {effectiveOnlyMine && hasRepoSessionsInScope ? (
                       <EmptyContent>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={async () => {
-                            await callAppTool('app_demo_action', { action: 'restore_demo' });
-                            showToast('已恢复示例数据');
-                          }}
-                        >
-                          恢复示例数据
+                        <Button variant="outline" size="sm" onClick={() => setOnlyMine(false)}>
+                          查看全部成员条目
                         </Button>
                       </EmptyContent>
+                    ) : (
+                      !isDemoActive &&
+                      (!config?.projects || config.projects.length === 0) && (
+                        <EmptyContent>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={async () => {
+                              await callAppTool('app_demo_action', { action: 'restore_demo' });
+                              showToast('已恢复示例数据');
+                            }}
+                          >
+                            恢复示例数据
+                          </Button>
+                        </EmptyContent>
+                      )
                     )}
                   </>
                 )}

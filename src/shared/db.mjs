@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { getDbPath } from './paths.mjs';
+import { matchMentionHandle, parseLabel } from './protocol.mjs';
 
 export const PANE_OWNER_TTL_MS = 90_000;
 
@@ -70,6 +71,56 @@ export function buildSearchSnippet(text, terms, maxLen = 110) {
   return `${prefix}${core}${suffix}`;
 }
 
+function extractLoginNames(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const login = String(typeof item === 'string' ? item : item?.login || '')
+      .trim()
+      .replace(/^@/, '');
+    if (!login) continue;
+    const lower = login.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(login);
+  }
+  return out;
+}
+
+export function labelMatchesAnyHandle(labelName, handles = [], customMappings = []) {
+  const cleanLabel = String(labelName || '').trim();
+  if (!cleanLabel) return false;
+  const handleSet = new Set(
+    (Array.isArray(handles) ? handles : [])
+      .map((h) => String(h || '').trim().replace(/^@/, '').toLowerCase())
+      .filter(Boolean)
+  );
+  if (handleSet.size === 0) return false;
+
+  if (handleSet.has(cleanLabel.replace(/^@/, '').toLowerCase())) {
+    return true;
+  }
+  const parsed = parseLabel(cleanLabel, customMappings);
+  if (parsed && parsed.id && parsed.id !== '*') {
+    if (handleSet.has(String(parsed.id).trim().replace(/^@/, '').toLowerCase())) {
+      return true;
+    }
+  }
+  const sepIdx = Math.max(cleanLabel.lastIndexOf(':'), cleanLabel.lastIndexOf('：'));
+  if (sepIdx >= 0) {
+    const suffix = cleanLabel
+      .slice(sepIdx + 1)
+      .trim()
+      .replace(/^@/, '')
+      .toLowerCase();
+    if (suffix && handleSet.has(suffix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function openDatabase(dbPath = getDbPath()) {
   const db = new DatabaseSync(dbPath);
   db.exec(`
@@ -107,6 +158,8 @@ export function openDatabase(dbPath = getDbPath()) {
       pinned INTEGER DEFAULT 0,
       muted INTEGER DEFAULT 0,
       participated INTEGER DEFAULT 0,
+      assignees_json TEXT DEFAULT '[]',
+      reviewers_json TEXT DEFAULT '[]',
       route_mode_override TEXT DEFAULT '',
       source TEXT DEFAULT 'github',
       synced_at INTEGER NOT NULL
@@ -259,6 +312,19 @@ export function openDatabase(dbPath = getDbPath()) {
     db.exec('ALTER TABLE pane_sessions ADD COLUMN receive_wakeup INTEGER NOT NULL DEFAULT 0;');
   }
 
+  const sessCols = new Set(
+    db
+      .prepare('PRAGMA table_info(sessions)')
+      .all()
+      .map((c) => String(c.name))
+  );
+  if (!sessCols.has('assignees_json')) {
+    db.exec("ALTER TABLE sessions ADD COLUMN assignees_json TEXT NOT NULL DEFAULT '[]';");
+  }
+  if (!sessCols.has('reviewers_json')) {
+    db.exec("ALTER TABLE sessions ADD COLUMN reviewers_json TEXT NOT NULL DEFAULT '[]';");
+  }
+
   return wrapDb(db);
 }
 
@@ -333,8 +399,8 @@ function wrapDb(db) {
       is_draft, is_merged, author_login, html_url, labels_json,
       last_actor, last_preview, last_event_at, updated_at_iso,
       unread_count, pending_wakeup, pending_action, pinned, muted,
-      participated, route_mode_override, source, synced_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      participated, assignees_json, reviewers_json, route_mode_override, source, synced_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(session_key) DO UPDATE SET
       project_id = excluded.project_id,
       repo = excluded.repo,
@@ -359,12 +425,16 @@ function wrapDb(db) {
       pending_wakeup = CASE WHEN excluded.pending_wakeup = 1 THEN 1 ELSE sessions.pending_wakeup END,
       pending_action = CASE WHEN excluded.pending_action != '' THEN excluded.pending_action ELSE sessions.pending_action END,
       participated = CASE WHEN excluded.participated = 1 THEN 1 ELSE sessions.participated END,
+      assignees_json = CASE WHEN excluded.assignees_json != '' THEN excluded.assignees_json ELSE sessions.assignees_json END,
+      reviewers_json = CASE WHEN excluded.reviewers_json != '' THEN excluded.reviewers_json ELSE sessions.reviewers_json END,
       source = excluded.source,
       synced_at = excluded.synced_at
   `);
 
   function mapSessionRow(r) {
     if (!r) return null;
+    const assigneesParsed = parseJsonSafe(r.assignees_json || '[]', []);
+    const reviewersParsed = parseJsonSafe(r.reviewers_json || '[]', []);
     return {
       session_key: r.session_key,
       project_id: r.project_id,
@@ -389,6 +459,8 @@ function wrapDb(db) {
       pinned: Boolean(r.pinned),
       muted: Boolean(r.muted),
       participated: Boolean(r.participated),
+      assignees: Array.isArray(assigneesParsed) ? assigneesParsed : [],
+      reviewers: Array.isArray(reviewersParsed) ? reviewersParsed : [],
       route_mode_override: r.route_mode_override || '',
       source: r.source || 'github',
       synced_at: Number(r.synced_at || 0),
@@ -405,6 +477,12 @@ function wrapDb(db) {
     db.exec('BEGIN IMMEDIATE');
     try {
       for (const s of items) {
+        const assigneesVal = Array.isArray(s.assignees)
+          ? JSON.stringify(extractLoginNames(s.assignees))
+          : '';
+        const reviewersVal = Array.isArray(s.reviewers)
+          ? JSON.stringify(extractLoginNames(s.reviewers))
+          : '';
         upsertSessionStmt.run(
           String(s.session_key),
           String(s.project_id),
@@ -429,6 +507,8 @@ function wrapDb(db) {
           s.pinned ? 1 : 0,
           s.muted ? 1 : 0,
           s.participated ? 1 : 0,
+          assigneesVal,
+          reviewersVal,
           String(s.route_mode_override || ''),
           String(s.source || 'github'),
           now
@@ -692,6 +772,14 @@ function wrapDb(db) {
     if (typeof patch.last_event_at === 'number') {
       sets.push('last_event_at = MAX(last_event_at, ?)');
       params.push(patch.last_event_at);
+    }
+    if (Array.isArray(patch.assignees)) {
+      sets.push('assignees_json = ?');
+      params.push(JSON.stringify(extractLoginNames(patch.assignees)));
+    }
+    if (Array.isArray(patch.reviewers)) {
+      sets.push('reviewers_json = ?');
+      params.push(JSON.stringify(extractLoginNames(patch.reviewers)));
     }
 
     if (sets.length === 0) return existing;
@@ -1875,6 +1963,171 @@ function wrapDb(db) {
     bumpSyncSeq();
   }
 
+  function annotateSessionsRelation(
+    sessions,
+    projects = [],
+    { ghLogin = '', defaultAgentId = '' } = {}
+  ) {
+    const list = Array.isArray(sessions) ? sessions : [];
+    if (list.length === 0) return [];
+
+    const projById = new Map();
+    const projectHandlesCache = new Map();
+    for (const p of Array.isArray(projects) ? projects : []) {
+      if (p?.id) projById.set(p.id, p);
+    }
+
+    const getHandlesForProject = (projectId) => {
+      const key = String(projectId || '');
+      if (projectHandlesCache.has(key)) return projectHandlesCache.get(key);
+      const proj = projById.get(key);
+      const out = [];
+      const seen = new Set();
+      for (const raw of [proj?.resolvedLogin || ghLogin, proj?.agentId, defaultAgentId]) {
+        const clean = String(raw || '').trim().replace(/^@/, '');
+        if (!clean) continue;
+        const lower = clean.toLowerCase();
+        if (seen.has(lower)) continue;
+        seen.add(lower);
+        out.push(clean);
+      }
+      const entry = { handles: out, handleSet: seen, proj };
+      projectHandlesCache.set(key, entry);
+      return entry;
+    };
+
+    const activeAssigneesBySession = new Map();
+    const activeRows = db
+      .prepare('SELECT session_key, LOWER(assignee_login) AS login FROM assignee_states WHERE active = 1')
+      .all();
+    for (const row of activeRows) {
+      const sk = String(row.session_key || '');
+      const lg = String(row.login || '').trim();
+      if (!sk || !lg) continue;
+      let set = activeAssigneesBySession.get(sk);
+      if (!set) {
+        set = new Set();
+        activeAssigneesBySession.set(sk, set);
+      }
+      set.add(lg);
+    }
+
+    const relatedMap = new Map();
+    const unresolvedBySession = new Map();
+
+    for (const s of list) {
+      if (!s?.session_key) continue;
+      if (s.source === 'demo') {
+        relatedMap.set(s.session_key, true);
+        continue;
+      }
+      const { handles, handleSet, proj } = getHandlesForProject(s.project_id);
+      if (handles.length === 0) {
+        relatedMap.set(s.session_key, true);
+        continue;
+      }
+
+      const authorLower = String(s.author_login || '').trim().replace(/^@/, '').toLowerCase();
+      const actorLower = String(s.last_actor || '').trim().replace(/^@/, '').toLowerCase();
+      let matched =
+        Boolean(authorLower && handleSet.has(authorLower)) ||
+        Boolean(actorLower && handleSet.has(actorLower)) ||
+        Boolean(s.participated) ||
+        Boolean(s.pinned) ||
+        Boolean(s.bound_conversation_id) ||
+        Boolean(s.pending_wakeup && s.pending_action !== 'CI 失败');
+
+      if (!matched && Array.isArray(s.assignees)) {
+        matched = s.assignees.some((a) =>
+          handleSet.has(String(a || '').trim().replace(/^@/, '').toLowerCase())
+        );
+      }
+      if (!matched) {
+        const stateLogins = activeAssigneesBySession.get(s.session_key);
+        if (stateLogins) {
+          for (const hLower of handleSet) {
+            if (stateLogins.has(hLower)) {
+              matched = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!matched && Array.isArray(s.reviewers)) {
+        matched = s.reviewers.some((r) =>
+          handleSet.has(String(r || '').trim().replace(/^@/, '').toLowerCase())
+        );
+      }
+      if (!matched && Array.isArray(s.labels)) {
+        const mappings = proj?.customLabelMappings || [];
+        matched = s.labels.some((l) => labelMatchesAnyHandle(l?.name || l, handles, mappings));
+      }
+      if (!matched) {
+        matched = Boolean(
+          matchMentionHandle(s.title || '', handles) ||
+            matchMentionHandle(s.body || '', handles)
+        );
+      }
+
+      if (matched) {
+        relatedMap.set(s.session_key, true);
+      } else {
+        unresolvedBySession.set(s.session_key, { handles, handleSet });
+      }
+    }
+
+    const unresolvedKeys = Array.from(unresolvedBySession.keys());
+    const CHUNK = 200;
+    for (let i = 0; i < unresolvedKeys.length; i += CHUNK) {
+      const chunk = unresolvedKeys.slice(i, i + CHUNK);
+      const ph = chunk.map(() => '?').join(', ');
+      const authorRows = db
+        .prepare(
+          `SELECT session_key, is_self, LOWER(COALESCE(author_login, '')) AS author
+           FROM timeline_events
+           WHERE session_key IN (${ph}) AND (is_self = 1 OR author_login != '')`
+        )
+        .all(...chunk);
+      for (const r of authorRows) {
+        const sk = String(r.session_key || '');
+        if (relatedMap.get(sk)) continue;
+        const info = unresolvedBySession.get(sk);
+        if (!info) continue;
+        const a = String(r.author || '').trim().replace(/^@/, '').toLowerCase();
+        if (Number(r.is_self) === 1 || (a && info.handleSet.has(a))) {
+          relatedMap.set(sk, true);
+        }
+      }
+    }
+
+    const stillUnresolved = unresolvedKeys.filter((k) => !relatedMap.get(k));
+    for (let i = 0; i < stillUnresolved.length; i += CHUNK) {
+      const chunk = stillUnresolved.slice(i, i + CHUNK);
+      const ph = chunk.map(() => '?').join(', ');
+      const mentionRows = db
+        .prepare(
+          `SELECT session_key, body
+           FROM timeline_events
+           WHERE session_key IN (${ph}) AND body LIKE '%@%'`
+        )
+        .all(...chunk);
+      for (const r of mentionRows) {
+        const sk = String(r.session_key || '');
+        if (relatedMap.get(sk)) continue;
+        const info = unresolvedBySession.get(sk);
+        if (!info) continue;
+        if (matchMentionHandle(r.body || '', info.handles)) {
+          relatedMap.set(sk, true);
+        }
+      }
+    }
+
+    return list.map((s) => ({
+      ...s,
+      related_to_me: Boolean(relatedMap.get(s.session_key)),
+    }));
+  }
+
   return {
     raw: db,
     close: () => db.close(),
@@ -1889,6 +2142,7 @@ function wrapDb(db) {
     findSessionByRepoNumber,
     listSessions,
     searchSessionsWithSnippets,
+    annotateSessionsRelation,
     updateSessionFlags,
     incrementSessionUnread,
     markAllSessionsRead,

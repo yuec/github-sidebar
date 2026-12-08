@@ -3,6 +3,7 @@ import {
   checkGhAuth,
   formatGhApiError,
   maintainProjectHeartbeat,
+  resolveProjectIdentity,
   syncProject,
 } from './github-client.mjs';
 
@@ -372,6 +373,7 @@ export async function syncAndDispatchProject(
   let heartbeat = { updated: false, reason: 'heartbeat_disabled' };
   if (project.heartbeatEnabled && project.heartbeatIssue) {
     heartbeat = await maintainProjectHeartbeat(db, project, syncRes.matchedOpenCount, {
+      selfLogin,
       clientOpts,
     });
   }
@@ -414,8 +416,11 @@ export async function syncAllProjects(
 
   for (const project of projects) {
     try {
+      const ident = resolveProjectIdentity(project, auth, {
+        defaultAgentId: cfg?.defaultAgentId || '',
+      });
       const res = await syncAndDispatchProject(db, cfg, project, {
-        selfLogin: auth.userLogin || '',
+        selfLogin: ident.login || auth.userLogin || '',
         force,
         syncClosed,
         clientOpts,

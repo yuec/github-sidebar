@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  UserCheck,
   X,
 } from 'lucide-react';
 import { parseMessageIdentity, stripHtmlAndMarkdownToPlain } from '../message-parser.mjs';
@@ -87,6 +88,10 @@ export interface SessionSidebarProps {
   onTypeFilterChange: (tf: 'all' | 'pr' | 'issue' | 'closed') => void;
   hasLegacyWakeAgents: boolean;
   legacyWakeAgentIds: string[];
+  onlyMine?: boolean;
+  onToggleOnlyMine?: (next: boolean) => void;
+  resolvedAccountLabel?: string;
+  hasResolvedAccount?: boolean;
   onSelectSession: (sessionKey: string) => void;
   onSyncProject: (proj: ProjectConfig) => void;
   onMarkAllRead?: (proj?: ProjectConfig | null) => void;
@@ -128,6 +133,10 @@ export function SessionSidebar({
   onTypeFilterChange,
   hasLegacyWakeAgents,
   legacyWakeAgentIds,
+  onlyMine = true,
+  onToggleOnlyMine,
+  resolvedAccountLabel = '',
+  hasResolvedAccount = false,
   onSelectSession,
   onSyncProject,
   onMarkAllRead,
@@ -164,10 +173,19 @@ export function SessionSidebar({
   const lockQuickTarget = currentProject || (projects.length === 1 ? projects[0] : null);
 
   const scopedIds = React.useMemo(() => new Set(scopedProjects.map((p) => p.id)), [scopedProjects]);
-  const scopedSessions = React.useMemo(
+  const repoScopedSessions = React.useMemo(
     () => allSourceSessions.filter((s) => scopedIds.has(s.project_id)),
     [allSourceSessions, scopedIds]
   );
+  const mineScopedSessions = React.useMemo(
+    () => repoScopedSessions.filter((s) => s.related_to_me !== false),
+    [repoScopedSessions]
+  );
+  const effectiveOnlyMine = Boolean(onlyMine && !isDemoActive && hasResolvedAccount);
+  const scopedSessions = effectiveOnlyMine ? mineScopedSessions : repoScopedSessions;
+  const hiddenByOnlyMineCount = effectiveOnlyMine
+    ? Math.max(0, repoScopedSessions.length - mineScopedSessions.length)
+    : 0;
 
   const typedSessions = React.useMemo(
     () =>
@@ -361,6 +379,45 @@ export function SessionSidebar({
           </div>
         )}
 
+        {!isDemoActive && scopedProjects.length > 0 && onToggleOnlyMine && (
+          <div
+            id="gw-only-mine-bar"
+            className="flex items-center justify-between gap-2 rounded-md border bg-muted/35 px-2 py-1 text-[11px]"
+          >
+            {hasResolvedAccount ? (
+              <>
+                <span className="flex min-w-0 items-center gap-1.5 truncate text-foreground/85">
+                  <UserCheck className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span className="truncate font-medium">
+                    {onlyMine
+                      ? `与我相关${resolvedAccountLabel ? ` (${resolvedAccountLabel})` : ''}`
+                      : '全部成员条目'}
+                  </span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    {onlyMine
+                      ? `${mineScopedSessions.length}/${repoScopedSessions.length}`
+                      : String(repoScopedSessions.length)}
+                  </span>
+                </span>
+                <Button
+                  id="gw-only-mine-toggle"
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="h-5 shrink-0 px-1.5 text-[10.5px] font-medium"
+                  onClick={() => onToggleOnlyMine(!onlyMine)}
+                >
+                  {onlyMine ? '看全部' : '仅看我的'}
+                </Button>
+              </>
+            ) : (
+              <span className="truncate text-muted-foreground">
+                未检测到 git / gh 账号，暂显示全部
+              </span>
+            )}
+          </div>
+        )}
+
         {/* Single-row Filter Bar */}
         <div className="flex items-center justify-between gap-1.5">
           <Tabs
@@ -480,7 +537,8 @@ export function SessionSidebar({
             }
             renderedProjectCount += 1;
             const isOpen = !collapsedProjects[proj.id];
-            const allProj = allSourceSessions.filter((s) => s.project_id === proj.id);
+            const allProj = scopedSessions.filter((s) => s.project_id === proj.id);
+            const repoProjTotal = repoScopedSessions.filter((s) => s.project_id === proj.id).length;
             const projUnread = allProj.reduce((acc, s) => acc + (s.unread_count || 0), 0);
             const projPending = allProj.filter((s) => s.pending_wakeup && s.state === 'open').length;
             const hbStatus = proj.heartbeatHealth?.status;
@@ -496,7 +554,7 @@ export function SessionSidebar({
                   <CollapsibleTrigger asChild>
                     <button
                       type="button"
-                      title={`${proj.repo} | 代号: ${proj.agentId}`}
+                      title={`${proj.repo} | 代号: ${proj.agentId || proj.resolvedLogin || '自动'}`}
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
                     >
                       <ChevronRight
@@ -571,16 +629,37 @@ export function SessionSidebar({
 
                 <CollapsibleContent className="space-y-0.5 pt-0.5">
                   {projSessions.length === 0 ? (
-                    <div className="px-3 py-4 text-center text-xs text-muted-foreground">
-                      暂无缓存条目，点击同步拉取仓库动态
-                    </div>
+                    effectiveOnlyMine && repoProjTotal > 0 ? (
+                      <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+                        <span>
+                          暂无与{resolvedAccountLabel ? ` ${resolvedAccountLabel} ` : '当前账号'}
+                          相关的条目（共 {repoProjTotal} 条）
+                        </span>
+                        {onToggleOnlyMine && (
+                          <Button
+                            type="button"
+                            variant="link"
+                            size="xs"
+                            className="ml-1 h-auto px-1 py-0 text-[11px]"
+                            onClick={() => onToggleOnlyMine(false)}
+                          >
+                            查看全部
+                          </Button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+                        暂无缓存条目，点击同步拉取仓库动态
+                      </div>
+                    )
                   ) : (
                     projSessions.map((s) => {
                       const active = activeSessionKey === s.session_key;
                       const parsed = parseMessageIdentity({
                         authorLogin: s.last_actor || '',
                         body: s.last_preview || '',
-                        projectAgentId: proj.agentId,
+                        projectAgentId:
+                          proj.agentId || proj.effectiveAgentId || proj.resolvedLogin || '',
                       });
                       const speakerText =
                         parsed.displayName && parsed.displayName !== 'unknown'
@@ -756,7 +835,38 @@ export function SessionSidebar({
 
         {projects.length > 0 && renderedProjectCount === 0 && (
           <div className="px-4 py-8 text-center text-xs text-muted-foreground">
-            没有匹配的 Issue 或 PR
+            {searchQuery.trim() && hiddenByOnlyMineCount > 0 ? (
+              <div className="space-y-1.5">
+                <p>与当前账号相关的条目暂无命中（另有 {hiddenByOnlyMineCount} 条其他成员命中结果）</p>
+                {onToggleOnlyMine && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => onToggleOnlyMine(false)}
+                  >
+                    查看全部成员结果
+                  </Button>
+                )}
+              </div>
+            ) : (
+              '没有匹配的 Issue 或 PR'
+            )}
+          </div>
+        )}
+
+        {searchQuery.trim() && renderedProjectCount > 0 && hiddenByOnlyMineCount > 0 && (
+          <div className="mt-1 flex items-center justify-between gap-2 rounded-md border border-dashed bg-muted/25 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+            <span className="truncate">另有 {hiddenByOnlyMineCount} 条其他成员命中结果</span>
+            {onToggleOnlyMine && (
+              <button
+                type="button"
+                className="shrink-0 cursor-pointer font-medium text-primary hover:underline"
+                onClick={() => onToggleOnlyMine(false)}
+              >
+                查看全部
+              </button>
+            )}
           </div>
         )}
       </div>

@@ -2,7 +2,11 @@ import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../shared/config.mjs';
 import { closeDb, getDb } from '../shared/db.mjs';
 import { ensureDemoData } from '../shared/demo-seed.mjs';
-import { formatGhApiError, isTransientGhNetworkError } from '../shared/github-client.mjs';
+import {
+  formatGhApiError,
+  isTransientGhNetworkError,
+  resolveProjectIdentity,
+} from '../shared/github-client.mjs';
 import {
   flushPendingWakeupQueue,
   getAggregatedSyncError,
@@ -165,8 +169,11 @@ export async function runPollerSidecar({
       anyPolled = true;
 
       try {
+        const ident = resolveProjectIdentity(project, ghAuth, {
+          defaultAgentId: cfg?.defaultAgentId || '',
+        });
         await syncAndDispatchProject(db, cfg, project, {
-          selfLogin: ghAuth.userLogin || '',
+          selfLogin: ident.login || ghAuth.userLogin || '',
           force: false,
           syncClosed: true,
           clientOpts,
