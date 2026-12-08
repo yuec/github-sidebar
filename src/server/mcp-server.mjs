@@ -102,6 +102,37 @@ function extractCallConversationId(extra) {
   ).trim();
 }
 
+function normalizeUiScope(raw) {
+  const value = String(raw || '').trim();
+  if (!value || value.length > 128 || /[\r\n\0]/.test(value)) return '';
+  return value;
+}
+
+function resolveSavedRepoScope(db, cfg, { activeWorkspace = null, extra = null } = {}) {
+  const realProjects = Array.isArray(cfg?.projects) ? cfg.projects : [];
+  const isValidScope = (scope) =>
+    scope === 'auto' || scope === 'all' || realProjects.some((p) => p.id === scope);
+  const callConvId = extractCallConversationId(extra);
+  if (callConvId) {
+    const convScope = normalizeUiScope(db.getKv(`pane_ui_scope:${callConvId}`, ''));
+    if (convScope && isValidScope(convScope)) {
+      return convScope;
+    }
+  }
+  const hasDetectedRepo = Boolean(activeWorkspace?.detectedRepos?.length);
+  const hasExplicitUnsupported = Boolean(
+    (activeWorkspace?.workspacePaths?.length || 0) > 0 ||
+      (activeWorkspace?.unsupportedRepos?.length || 0) > 0
+  );
+  if (!hasDetectedRepo && !hasExplicitUnsupported) {
+    const fallback = normalizeUiScope(db.getKv('last_manual_repo_scope', ''));
+    if (fallback && isValidScope(fallback)) {
+      return fallback;
+    }
+  }
+  return '';
+}
+
 function resolveWorkspaceContext(db, extra) {
   const callConvId = extractCallConversationId(extra);
   if (callConvId) {
@@ -279,6 +310,7 @@ function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null }
   }
 
   const { activeWorkspace, workspaceSource } = resolveWorkspaceContext(db, extra);
+  const savedRepoScope = resolveSavedRepoScope(db, cfg, { activeWorkspace, extra });
   const projects = getEffectiveProjects(db, cfg, activeWorkspace);
   const cachedAuth = db.getKv('gh_auth_cache', null);
   const rawSessions = db.listSessions({ limit: 300 });
@@ -330,6 +362,7 @@ function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null }
     },
     activeWorkspace,
     workspaceSource,
+    savedRepoScope,
     lastDetectedWorkspace: db.getKv('last_detected_workspace_context', null),
     hasLegacyWakeAgents: listLegacyWakeAgents().length > 0,
     legacyWakeAgentIds: listLegacyWakeAgents(),
@@ -1266,19 +1299,35 @@ server.registerTool(
       paneId: z.string().min(1),
       projectId: z.string().optional(),
       sessionKey: z.string().optional(),
+      uiScope: z.string().optional(),
       receiveWakeup: z.boolean().optional(),
       claimIfUnowned: z.boolean().optional(),
       forceTakeover: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   },
-  async (args = {}) => {
+  async (args = {}, extra = {}) => {
     const db = getDb();
     const cfg = loadConfig();
     const rawPid = String(args.projectId || '').trim();
     const realProjects = Array.isArray(cfg.projects) ? cfg.projects : [];
     const validReal = rawPid ? realProjects.some((p) => p.id === rawPid) : true;
     const targetPid = validReal ? rawPid : '';
+
+    const rawUiScope = typeof args.uiScope === 'string' ? normalizeUiScope(args.uiScope) : '';
+    const validUiScope =
+      rawUiScope === 'auto' ||
+      rawUiScope === 'all' ||
+      (rawUiScope && realProjects.some((p) => p.id === rawUiScope))
+        ? rawUiScope
+        : '';
+    if (validUiScope) {
+      const callConvId = extractCallConversationId(extra);
+      if (callConvId) {
+        db.setKv(`pane_ui_scope:${callConvId}`, validUiScope);
+      }
+      db.setKv('last_manual_repo_scope', validUiScope);
+    }
 
     const paneScope = db.configurePaneScope({
       paneId: args.paneId,
@@ -1307,6 +1356,7 @@ server.registerTool(
       content: [{ type: 'text', text: paneScope.owned ? 'owned' : 'standby' }],
       structuredContent: {
         paneScope,
+        ...(validUiScope ? { savedRepoScope: validUiScope } : {}),
         paneWakeupOwners: db.getPaneWakeupOwners({ maxAgeMs: PANE_OWNER_TTL_MS }),
         pendingPaneCounts: db.countPendingPaneWakeupsByProject(),
         pendingPaneWakeups,

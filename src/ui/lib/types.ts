@@ -246,6 +246,7 @@ export interface UiPayload {
   config?: GlobalConfig;
   activeWorkspace?: WorkspaceContext | null;
   workspaceSource?: 'conversation' | 'global_active' | string;
+  savedRepoScope?: string;
   lastDetectedWorkspace?: WorkspaceContext | null;
   hasLegacyWakeAgents?: boolean;
   legacyWakeAgentIds?: string[];

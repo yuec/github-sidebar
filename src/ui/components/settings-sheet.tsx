@@ -114,7 +114,7 @@ export function SettingsSheet({
   onTogglePaneReceive,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.13',
+  clientVersion = '1.6.14',
   sidecar,
   ghAuth,
   agentApi,

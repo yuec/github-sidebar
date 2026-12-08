@@ -69,6 +69,7 @@ export interface SessionSidebarProps {
   searching?: boolean;
   repoScope: string;
   onRepoScopeChange: (scope: string) => void;
+  isUnboundWorkspace?: boolean;
   paneId?: string;
   isConversationPane?: boolean;
   isDemoActive?: boolean;
@@ -118,6 +119,7 @@ export function SessionSidebar({
   searching = false,
   repoScope,
   onRepoScopeChange,
+  isUnboundWorkspace = false,
   paneId = '',
   isConversationPane = false,
   isDemoActive = false,
@@ -260,7 +262,9 @@ export function SessionSidebar({
               <SelectItem value="auto">
                 {hasCurrent
                   ? `自动跟随: ${currentProject?.alias || currentProject?.repo}`
-                  : '自动跟随（当前无绑定）'}
+                  : isUnboundWorkspace
+                    ? '自动跟随（未绑定，浏览全部）'
+                    : '自动跟随（当前无绑定）'}
               </SelectItem>
               {projects.map((p) => (
                 <SelectItem key={p.id} value={p.id}>
@@ -362,7 +366,13 @@ export function SessionSidebar({
               <>
                 <span className="flex min-w-0 items-center gap-1.5 truncate text-muted-foreground">
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400" />
-                  <span className="truncate">未锁仓 (仅浏览)</span>
+                  {isUnboundWorkspace ? (
+                    <span id="gw-unbound-workspace-hint" className="truncate">
+                      当前会话无工作区 (仅浏览)
+                    </span>
+                  ) : (
+                    <span className="truncate">未锁仓 (仅浏览)</span>
+                  )}
                 </span>
                 {lockQuickTarget && (
                   <Button

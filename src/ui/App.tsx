@@ -70,7 +70,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.13';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.14';
 
 function compareSemver(a: string, b: string): number {
   const pa = String(a || '')
@@ -92,6 +92,31 @@ const PANE_ID =
   `pane-${Math.random().toString(36).slice(2)}-${Date.now()}`;
 
 const VALID_MODES = ['active-pane', 'per-project', 'notify-only'];
+const REPO_SCOPE_STORAGE_KEY = 'gw:repoScope';
+
+function readStoredRepoScope(): string {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return '';
+    const val = String(window.localStorage.getItem(REPO_SCOPE_STORAGE_KEY) || '').trim();
+    return val && val.length <= 128 ? val : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredRepoScope(scope: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const val = String(scope || '').trim();
+    if (val) {
+      window.localStorage.setItem(REPO_SCOPE_STORAGE_KEY, val);
+    } else {
+      window.localStorage.removeItem(REPO_SCOPE_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
 
 function applyThemeContext(ctx?: McpUiHostContext | null) {
   if (!ctx) return;
@@ -142,7 +167,7 @@ export default function WakeupApp() {
   const [searchResults, setSearchResults] = React.useState<SessionItem[] | null>(null);
   const [searchingSidebar, setSearchingSidebar] = React.useState(false);
   const searchReqSeqRef = React.useRef(0);
-  const [repoScope, setRepoScope] = React.useState<string>('auto');
+  const [repoScope, setRepoScope] = React.useState<string>(() => readStoredRepoScope() || 'auto');
   const [onlyMine, setOnlyMine] = React.useState(true);
   const [filterChip, setFilterChip] = React.useState<'all' | 'pending' | 'unread'>('all');
   const [typeFilter, setTypeFilter] = React.useState<'all' | 'pr' | 'issue' | 'closed'>('all');
@@ -200,6 +225,7 @@ export default function WakeupApp() {
   const bootPhaseRef = React.useRef(bootPhase);
   bootPhaseRef.current = bootPhase;
   const activeSessionRef = React.useRef<SessionItem | null>(null);
+  const projectsRef = React.useRef<ProjectConfig[]>([]);
   const capabilitiesRef = React.useRef<HostCaps | null>(null);
   const autoSelectScopeRef = React.useRef<string>('');
   const lockedWakeupProjectIdRef = React.useRef<string>('');
@@ -207,8 +233,11 @@ export default function WakeupApp() {
   const autoLockedConvProjectRef = React.useRef<string>('');
   const userPausedProjectsRef = React.useRef<Set<string>>(new Set());
   const scopeEpochRef = React.useRef(0);
+  const hydratedScopeRef = React.useRef(false);
+  const userChangedScopeRef = React.useRef(false);
 
   activeSessionRef.current = activeSession;
+  projectsRef.current = projects;
   capabilitiesRef.current = capabilities;
 
   const showToast = React.useCallback((msg: string) => {
@@ -266,11 +295,36 @@ export default function WakeupApp() {
         setLegacyServerDetected(false);
       }
     }
-    if (Array.isArray(data.projects)) {
-      const nextProjects = data.projects;
-      setProjects(nextProjects);
+    const nextProjectsList = Array.isArray(data.projects) ? data.projects : null;
+    if (nextProjectsList) {
+      setProjects(nextProjectsList);
+    }
+    if (
+      typeof data.savedRepoScope === 'string' &&
+      !hydratedScopeRef.current &&
+      !userChangedScopeRef.current
+    ) {
+      hydratedScopeRef.current = true;
+      const rawSaved = data.savedRepoScope.trim();
+      const candidateProjects = nextProjectsList ?? projectsRef.current;
+      const isConvPane = capabilitiesRef.current?.message !== false;
+      let resolved = '';
+      if (
+        rawSaved === 'auto' ||
+        rawSaved === 'all' ||
+        (rawSaved && candidateProjects.some((p) => p.id === rawSaved))
+      ) {
+        resolved = !isConvPane && rawSaved === 'auto' ? 'all' : rawSaved;
+      } else if (rawSaved === '') {
+        resolved = isConvPane ? 'auto' : 'all';
+      }
+      if (resolved) {
+        setRepoScope(resolved);
+        writeStoredRepoScope(resolved);
+      }
+    } else if (nextProjectsList) {
       setRepoScope((prev) =>
-        prev === 'auto' || prev === 'all' || nextProjects.some((p) => p.id === prev)
+        prev === 'auto' || prev === 'all' || nextProjectsList.some((p) => p.id === prev)
           ? prev
           : 'auto'
       );
@@ -468,6 +522,7 @@ export default function WakeupApp() {
       setBootPhase((prev) => (prev === 'ready' ? 'ready' : 'loading'));
 
       const hostCaps = (mcpApp.getHostCapabilities() || {}) as HostCaps;
+      capabilitiesRef.current = hostCaps;
       setCapabilities(hostCaps);
       if (!hostCaps?.message) {
         setComposerMode('github');
@@ -536,16 +591,30 @@ export default function WakeupApp() {
   );
 
   const isConversationPane = Boolean(capabilities?.message);
+  const hasExplicitWorkspacePaths = Boolean(
+    activeWorkspace &&
+      ((activeWorkspace.workspacePaths?.length || 0) > 0 ||
+        (activeWorkspace.unsupportedRepos?.length || 0) > 0)
+  );
   const isUnsupportedAutoScope = Boolean(
     !isDemoActive &&
       isConversationPane &&
       repoScope === 'auto' &&
       activeWorkspace &&
-      (!activeWorkspace.detectedRepos || activeWorkspace.detectedRepos.length === 0)
+      (!activeWorkspace.detectedRepos || activeWorkspace.detectedRepos.length === 0) &&
+      hasExplicitWorkspacePaths
+  );
+  const isUnboundWorkspaceBrowse = Boolean(
+    !isDemoActive &&
+      isConversationPane &&
+      repoScope === 'auto' &&
+      !hasExplicitWorkspacePaths &&
+      (!activeWorkspace?.detectedRepos || activeWorkspace.detectedRepos.length === 0) &&
+      projects.length > 0
   );
 
   const unsupportedWorkspaceInfo = React.useMemo(() => {
-    if (!isUnsupportedAutoScope || !activeWorkspace) return null;
+    if (!isUnsupportedAutoScope || !activeWorkspace || !hasExplicitWorkspacePaths) return null;
     const paths = activeWorkspace.workspacePaths || [];
     const unsupported = activeWorkspace.unsupportedRepos || [];
     const hosts = unsupported
@@ -559,23 +628,14 @@ export default function WakeupApp() {
         hosts,
       };
     }
-    if (paths.length > 0) {
-      return {
-        title: '仅支持 GitHub 代码仓库',
-        detail:
-          '当前工作区目录不是 GitHub 代码仓库（含普通非代码文件夹或未配置 github.com 远程地址）。本插件仅支持 GitHub 代码仓库（支持目录本身或其下一级子目录）。',
-        paths,
-        hosts: [] as string[],
-      };
-    }
     return {
       title: '仅支持 GitHub 代码仓库',
       detail:
-        '当前会话未关联本地 GitHub 代码仓库。本插件仅支持 GitHub 代码仓库，请在 GitHub 仓库工作区中发送消息自动识别，或切换查看已监控的 GitHub 仓库。',
-      paths: [] as string[],
+        '当前工作区目录不是 GitHub 代码仓库（含普通非代码文件夹或未配置 github.com 远程地址）。本插件仅支持 GitHub 代码仓库（支持目录本身或其下一级子目录）。',
+      paths,
       hosts: [] as string[],
     };
-  }, [isUnsupportedAutoScope, activeWorkspace]);
+  }, [hasExplicitWorkspacePaths, isUnsupportedAutoScope, activeWorkspace]);
 
   const scopedProjects = React.useMemo(() => {
     if (isUnsupportedAutoScope) {
@@ -672,10 +732,12 @@ export default function WakeupApp() {
         claimIfUnowned?: boolean;
         forceTakeover?: boolean;
         receiveWakeup?: boolean;
+        uiScope?: string;
       } = {}
     ): Promise<UiPayload | undefined> => {
       if (!connectedRef.current || !capabilitiesRef.current?.message) return undefined;
       const cleanPid = String(nextProjectId || '').trim();
+      const { uiScope, ...scopeOpts } = opts;
       lockedWakeupProjectIdRef.current = cleanPid;
       lastSyncedServerProjectRef.current = cleanPid;
       const epoch = ++scopeEpochRef.current;
@@ -684,7 +746,8 @@ export default function WakeupApp() {
           paneId: PANE_ID,
           projectId: cleanPid,
           sessionKey: activeSessionRef.current?.session_key || undefined,
-          ...opts,
+          ...(uiScope ? { uiScope } : {}),
+          ...scopeOpts,
         });
         if (
           epoch === scopeEpochRef.current &&
@@ -709,12 +772,14 @@ export default function WakeupApp() {
 
   const handleRepoScopeChange = React.useCallback(
     async (nextScope: string) => {
+      userChangedScopeRef.current = true;
       setRepoScope(nextScope);
+      writeStoredRepoScope(nextScope);
       if (!isConversationPane || isDemoActive) return;
 
       if (nextScope === 'all') {
         autoLockedConvProjectRef.current = '';
-        await syncPaneScope('', { receiveWakeup: false });
+        await syncPaneScope('', { receiveWakeup: false, uiScope: 'all' });
         return;
       }
 
@@ -726,16 +791,16 @@ export default function WakeupApp() {
           const exactPid = activeWorkspace.projectIds[0];
           if (!userPausedProjectsRef.current.has(exactPid)) {
             autoLockedConvProjectRef.current = exactPid;
-            await syncPaneScope(exactPid, { claimIfUnowned: true });
+            await syncPaneScope(exactPid, { claimIfUnowned: true, uiScope: 'auto' });
             return;
           }
         }
-        await syncPaneScope('', { receiveWakeup: false });
+        await syncPaneScope('', { receiveWakeup: false, uiScope: 'auto' });
         return;
       }
 
       userPausedProjectsRef.current.delete(nextScope);
-      const res = await syncPaneScope(nextScope, { claimIfUnowned: true });
+      const res = await syncPaneScope(nextScope, { claimIfUnowned: true, uiScope: nextScope });
       const proj = projects.find((p) => p.id === nextScope);
       const label = proj?.alias || proj?.repo || nextScope;
       if (res?.paneScope?.conflict) {
@@ -761,10 +826,13 @@ export default function WakeupApp() {
       if (!pid || !isConversationPane || isDemoActive) return;
       if (enable) {
         userPausedProjectsRef.current.delete(pid);
+        userChangedScopeRef.current = true;
         setRepoScope(pid);
+        writeStoredRepoScope(pid);
         const res = await syncPaneScope(pid, {
           forceTakeover: true,
           receiveWakeup: true,
+          uiScope: pid,
         });
         if (res?.paneScope?.owned) {
           showToast('已由本窗格接管该仓库唤醒');
@@ -1910,6 +1978,7 @@ export default function WakeupApp() {
             searching={searchingSidebar}
             repoScope={repoScope}
             onRepoScopeChange={(scope) => void handleRepoScopeChange(scope)}
+            isUnboundWorkspace={isUnboundWorkspaceBrowse}
             paneId={PANE_ID}
             isConversationPane={isConversationPane}
             isDemoActive={isDemoActive}

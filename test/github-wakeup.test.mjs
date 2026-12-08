@@ -4438,3 +4438,253 @@ test('polling interval defaults to 30s (min 15s) and syncProject skips unchanged
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('unbound workspace stays browse-only without blocking banner and persists manual repoScope across restarts', async () => {
+  const tmpData = makeTempDir('gw-unbound-scope-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { saveConfig, upsertProjectConfig } = await import('../src/shared/config.mjs');
+
+  saveConfig({
+    demoMode: false,
+    demoCleared: true,
+    wakeupEnabled: true,
+    notifyDesktop: true,
+    defaultPollIntervalSec: 30,
+  });
+  upsertProjectConfig({
+    id: 'acme-one',
+    repo: 'acme/one',
+    alias: 'one',
+    agentId: 'alice',
+    routeMode: 'active-pane',
+    enabled: true,
+    wakeupEnabled: true,
+  });
+  upsertProjectConfig({
+    id: 'acme-two',
+    repo: 'acme/two',
+    alias: 'two',
+    agentId: 'bob',
+    routeMode: 'active-pane',
+    enabled: true,
+    wakeupEnabled: true,
+  });
+
+  const db = openDatabase();
+  const now = Date.now();
+  db.setKv('workspace_context:conv-unbound-1', {
+    conversationId: 'conv-unbound-1',
+    workspacePaths: [],
+    detectedRepos: [],
+    unsupportedRepos: [],
+    projectIds: [],
+    updatedAt: now,
+  });
+  db.setKv('workspace_context:conv-unbound-2', {
+    conversationId: 'conv-unbound-2',
+    workspacePaths: [],
+    detectedRepos: [],
+    unsupportedRepos: [],
+    projectIds: [],
+    updatedAt: now,
+  });
+  db.setKv('workspace_context:conv-bound-2', {
+    conversationId: 'conv-bound-2',
+    workspacePaths: ['/tmp/acme-two'],
+    detectedRepos: [{ repo: 'acme/two', rootDir: '/tmp/acme-two', alias: 'two' }],
+    unsupportedRepos: [],
+    projectIds: ['acme-two'],
+    updatedAt: now,
+  });
+  db.setKv('workspace_context:conv-unsupported', {
+    conversationId: 'conv-unsupported',
+    workspacePaths: ['/tmp/non-github-dir'],
+    detectedRepos: [],
+    unsupportedRepos: [{ rootDir: '/tmp/non-github-dir', remoteHost: 'gitlab.example.com' }],
+    projectIds: [],
+    updatedAt: now,
+  });
+  db.setKv('active_workspace_context', {
+    conversationId: 'conv-unbound-1',
+    workspacePaths: [],
+    detectedRepos: [],
+    unsupportedRepos: [],
+    projectIds: [],
+    updatedAt: now,
+  });
+  db.close();
+
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  let child1 = null;
+  let child2 = null;
+
+  const startServer = async (clientName) => {
+    const child = spawn(process.execPath, [serverPath], {
+      env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const rpc = createJsonRpcClient(child);
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: clientName, version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+    return { child, rpc };
+  };
+
+  try {
+    const s1 = await startServer('gw-scope-test-1');
+    child1 = s1.child;
+
+    const setAll = await s1.rpc.request('tools/call', {
+      name: 'app_set_pane_scope',
+      arguments: {
+        paneId: 'pane-u1',
+        projectId: '',
+        receiveWakeup: false,
+        uiScope: 'all',
+      },
+      _meta: { conversationId: 'conv-unbound-1' },
+    });
+    assert.equal(setAll.structuredContent.savedRepoScope, 'all');
+    assert.equal(setAll.structuredContent.paneScope.owned, false);
+
+    const bootAll = await s1.rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-u1', refreshAuth: false },
+      _meta: { conversationId: 'conv-unbound-1' },
+    });
+    assert.equal(bootAll.structuredContent.savedRepoScope, 'all');
+
+    const setOne = await s1.rpc.request('tools/call', {
+      name: 'app_set_pane_scope',
+      arguments: {
+        paneId: 'pane-u1',
+        projectId: 'acme-one',
+        claimIfUnowned: true,
+        uiScope: 'acme-one',
+      },
+      _meta: { conversationId: 'conv-unbound-1' },
+    });
+    assert.equal(setOne.structuredContent.savedRepoScope, 'acme-one');
+    assert.equal(setOne.structuredContent.paneScope.owned, true);
+
+    // Unmount cleanup omits uiScope and must not clobber saved uiScope
+    const cleanup = await s1.rpc.request('tools/call', {
+      name: 'app_set_pane_scope',
+      arguments: { paneId: 'pane-u1', projectId: '', receiveWakeup: false },
+      _meta: { conversationId: 'conv-unbound-1' },
+    });
+    assert.deepEqual(cleanup.structuredContent.paneWakeupOwners, {});
+
+    child1.kill('SIGTERM');
+    await new Promise((resolve) => child1.once('exit', resolve));
+    child1 = null;
+
+    // Simulate process restart with fresh server instance
+    const s2 = await startServer('gw-scope-test-2');
+    child2 = s2.child;
+
+    const restartUnbound1 = await s2.rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-u1-restarted', refreshAuth: false },
+      _meta: { conversationId: 'conv-unbound-1' },
+    });
+    assert.equal(restartUnbound1.structuredContent.savedRepoScope, 'acme-one');
+    assert.deepEqual(
+      restartUnbound1.structuredContent.paneWakeupOwners,
+      {},
+      'Restored single-repo scope must stay browse-only on boot without claiming wakeup ownership'
+    );
+
+    const restartUnbound2 = await s2.rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-u2-restarted', refreshAuth: false },
+      _meta: { conversationId: 'conv-unbound-2' },
+    });
+    assert.equal(restartUnbound2.structuredContent.savedRepoScope, 'acme-one');
+    assert.deepEqual(restartUnbound2.structuredContent.paneWakeupOwners, {});
+
+    const restartBound = await s2.rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-b2', refreshAuth: false },
+      _meta: { conversationId: 'conv-bound-2' },
+    });
+    assert.equal(
+      restartBound.structuredContent.savedRepoScope,
+      '',
+      'Repo-bound chat must not inherit unbound fallback scope'
+    );
+
+    const restartUnsupported = await s2.rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-unsup', refreshAuth: false },
+      _meta: { conversationId: 'conv-unsupported' },
+    });
+    assert.equal(
+      restartUnsupported.structuredContent.savedRepoScope,
+      '',
+      'Explicit non-GitHub workspace must stay in auto warning mode'
+    );
+
+    await s2.rpc.request('tools/call', {
+      name: 'app_set_pane_scope',
+      arguments: {
+        paneId: 'pane-u1-restarted',
+        projectId: '',
+        receiveWakeup: false,
+        uiScope: 'auto',
+      },
+      _meta: { conversationId: 'conv-unbound-1' },
+    });
+    const backToAuto = await s2.rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-u1-restarted', refreshAuth: false },
+      _meta: { conversationId: 'conv-unbound-1' },
+    });
+    assert.equal(backToAuto.structuredContent.savedRepoScope, 'auto');
+
+    // UI source & bundle checks
+    const appSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'src', 'ui', 'App.tsx'), 'utf8');
+    const sidebarSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'session-sidebar.tsx'),
+      'utf8'
+    );
+    const typesSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'src', 'ui', 'lib', 'types.ts'), 'utf8');
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+
+    assert.ok(appSrc.includes('hasExplicitWorkspacePaths'));
+    assert.ok(appSrc.includes('isUnboundWorkspaceBrowse'));
+    assert.ok(appSrc.includes('readStoredRepoScope'));
+    assert.ok(appSrc.includes('hydratedScopeRef'));
+    assert.ok(appSrc.includes('gw:repoScope'));
+    assert.ok(typesSrc.includes('savedRepoScope?: string;'));
+    assert.ok(sidebarSrc.includes('当前会话无工作区 (仅浏览)'));
+    assert.ok(sidebarSrc.includes('自动跟随（未绑定，浏览全部）'));
+    assert.ok(sidebarSrc.includes('gw-unbound-workspace-hint'));
+    assert.ok(distHtml.includes('gw:repoScope'));
+    assert.ok(/\\u5f53\\u524d\\u4f1a\\u8bdd\\u65e0\\u5de5\\u4f5c\\u533a/i.test(distHtml));
+    assert.ok(/\\u81ea\\u52a8\\u8ddf\\u968f\\uff08\\u672a\\u7ed1\\u5b9a\\uff0c\\u6d4f\\u89c8\\u5168\\u90e8\\uff09/i.test(distHtml));
+    assert.ok(distHtml.includes('gw-unbound-workspace-hint'));
+    assert.ok(!distHtml.includes('\u00b7'));
+    assert.ok(!appSrc.includes('\u00b7'));
+    assert.ok(!sidebarSrc.includes('\u00b7'));
+  } finally {
+    if (child1 && !child1.killed) {
+      child1.kill('SIGTERM');
+      await new Promise((resolve) => child1.once('exit', resolve));
+    }
+    if (child2 && !child2.killed) {
+      child2.kill('SIGTERM');
+      await new Promise((resolve) => child2.once('exit', resolve));
+    }
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
