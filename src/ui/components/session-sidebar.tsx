@@ -1,6 +1,7 @@
 import * as React from 'react';
 import {
   BellOff,
+  CheckCheck,
   CheckCircle2,
   ChevronRight,
   CircleDot,
@@ -85,6 +86,8 @@ export interface SessionSidebarProps {
   legacyWakeAgentIds: string[];
   onSelectSession: (sessionKey: string) => void;
   onSyncProject: (proj: ProjectConfig) => void;
+  onMarkAllRead?: (proj?: ProjectConfig | null) => void;
+  markingAllRead?: boolean;
   onConfigureProject: (proj: ProjectConfig) => void;
   onTogglePin: (session: SessionItem) => void;
   onToggleRead: (session: SessionItem) => void;
@@ -123,6 +126,8 @@ export function SessionSidebar({
   legacyWakeAgentIds,
   onSelectSession,
   onSyncProject,
+  onMarkAllRead,
+  markingAllRead = false,
   onConfigureProject,
   onTogglePin,
   onToggleRead,
@@ -173,6 +178,7 @@ export function SessionSidebar({
 
   const pendingCount = typedSessions.filter((s) => s.pending_wakeup && s.state === 'open').length;
   const unreadCount = typedSessions.filter((s) => s.unread_count > 0).length;
+  const scopedUnreadSessionCount = scopedSessions.filter((s) => s.unread_count > 0).length;
 
   const typeCounts = React.useMemo(
     () => ({
@@ -384,6 +390,22 @@ export function SessionSidebar({
             </SelectContent>
           </Select>
         </div>
+
+        {filterChip === 'unread' && scopedUnreadSessionCount > 0 && onMarkAllRead && (
+          <div className="flex items-center justify-between gap-2 rounded-md bg-muted/45 px-2 py-1 text-[11px]">
+            <span className="text-muted-foreground">共 {scopedUnreadSessionCount} 条未读会话</span>
+            <Button
+              variant="ghost"
+              size="xs"
+              className="h-5 px-1.5 text-[11px] font-medium"
+              disabled={markingAllRead}
+              onClick={() => onMarkAllRead(null)}
+            >
+              <CheckCheck className="h-3 w-3" />
+              {markingAllRead ? '处理中...' : '全部标为已读'}
+            </Button>
+          </div>
+        )}
       </div>
 
       {/* Session Groups */}
@@ -497,6 +519,18 @@ export function SessionSidebar({
 
                   <div className="flex shrink-0 items-center gap-1">
                     <div className="hidden items-center gap-0.5 group-hover/proj:inline-flex">
+                      {projUnread > 0 && onMarkAllRead && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="h-5 w-5 p-0 text-muted-foreground"
+                          title={`将 ${proj.alias || proj.repo} 全部标为已读`}
+                          disabled={markingAllRead}
+                          onClick={() => onMarkAllRead(proj)}
+                        >
+                          <CheckCheck className="h-3 w-3" />
+                        </Button>
+                      )}
                       <Button
                         variant="ghost"
                         size="xs"

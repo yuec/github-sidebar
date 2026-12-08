@@ -560,6 +560,32 @@ function wrapDb(db) {
     );
   }
 
+  function markAllSessionsRead({ projectId = null, projectIds = null } = {}) {
+    const pid = String(projectId || '').trim();
+    let res;
+    if (pid) {
+      res = db
+        .prepare('UPDATE sessions SET unread_count = 0 WHERE project_id = ? AND unread_count > 0')
+        .run(pid);
+    } else if (Array.isArray(projectIds)) {
+      const cleanIds = Array.from(
+        new Set(projectIds.map((id) => String(id || '').trim()).filter(Boolean))
+      );
+      if (cleanIds.length === 0) return { updated: 0 };
+      const placeholders = cleanIds.map(() => '?').join(', ');
+      res = db
+        .prepare(
+          `UPDATE sessions SET unread_count = 0 WHERE project_id IN (${placeholders}) AND unread_count > 0`
+        )
+        .run(...cleanIds);
+    } else {
+      res = db.prepare('UPDATE sessions SET unread_count = 0 WHERE unread_count > 0').run();
+    }
+    const updated = Number(res.changes || 0);
+    if (updated > 0) bumpSyncSeq();
+    return { updated };
+  }
+
   const upsertTimelineStmt = db.prepare(`
     INSERT INTO timeline_events (
       session_key, event_uid, event_type, author_login, is_self, is_bot,
@@ -1714,6 +1740,7 @@ function wrapDb(db) {
     listSessions,
     updateSessionFlags,
     incrementSessionUnread,
+    markAllSessionsRead,
     hasTimelineEvent,
     getTimelineEvent,
     upsertTimelineEvents,

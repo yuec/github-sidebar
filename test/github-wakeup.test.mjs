@@ -3475,3 +3475,140 @@ test('Edge-triggered watchAssignees allows self-assignment without loops/storms,
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('markAllSessionsRead & app_mark_all_read clear unread_count cleanly while preserving pending_wakeup, pinned, and muted', async () => {
+  const tmpData = makeTempDir('gw-mark-all-read-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { saveConfig, upsertProjectConfig } = await import('../src/shared/config.mjs');
+  const db = openDatabase();
+  let mcpChild = null;
+
+  try {
+    saveConfig({ demoMode: false, demoCleared: true, wakeupEnabled: false });
+    upsertProjectConfig({ id: 'proj-alpha', repo: 'acme/alpha', alias: 'alpha', agentId: 'dev-bot' });
+    upsertProjectConfig({ id: 'proj-beta', repo: 'acme/beta', alias: 'beta', agentId: 'dev-bot' });
+
+    db.upsertSessions([
+      {
+        session_key: 'acme/alpha#1',
+        project_id: 'proj-alpha',
+        repo: 'acme/alpha',
+        number: 1,
+        kind: 'issue',
+        title: 'Unread pending pinned',
+        body: 'body 1',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/alpha/issues/1',
+        last_event_at: 3000,
+        updated_at_iso: '2026-12-08T01:00:00Z',
+        unread_count: 3,
+        pending_wakeup: true,
+        pending_action: '派活',
+        pinned: true,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/alpha#2',
+        project_id: 'proj-alpha',
+        repo: 'acme/alpha',
+        number: 2,
+        kind: 'pr',
+        title: 'Unread muted',
+        body: 'body 2',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/alpha/pull/2',
+        last_event_at: 2000,
+        updated_at_iso: '2026-12-08T00:50:00Z',
+        unread_count: 1,
+        muted: true,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/beta#3',
+        project_id: 'proj-beta',
+        repo: 'acme/beta',
+        number: 3,
+        kind: 'issue',
+        title: 'Beta unread',
+        body: 'body 3',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/beta/issues/3',
+        last_event_at: 1000,
+        updated_at_iso: '2026-12-08T00:40:00Z',
+        unread_count: 4,
+        source: 'github',
+      },
+    ]);
+
+    const seqBefore = db.getSyncSeq();
+    const resAlpha = db.markAllSessionsRead({ projectId: 'proj-alpha' });
+    assert.equal(resAlpha.updated, 2);
+    assert.ok(db.getSyncSeq() > seqBefore);
+
+    const s1 = db.getSession('acme/alpha#1');
+    const s2 = db.getSession('acme/alpha#2');
+    const s3 = db.getSession('acme/beta#3');
+    assert.equal(s1?.unread_count, 0);
+    assert.equal(s1?.pending_wakeup, true);
+    assert.equal(s1?.pending_action, '派活');
+    assert.equal(s1?.pinned, true);
+    assert.equal(s2?.unread_count, 0);
+    assert.equal(s2?.muted, true);
+    assert.equal(s3?.unread_count, 4);
+
+    assert.equal(db.markAllSessionsRead({ projectId: 'proj-alpha' }).updated, 0);
+    assert.equal(db.markAllSessionsRead({ projectIds: [] }).updated, 0);
+    assert.equal(db.getSession('acme/beta#3')?.unread_count, 4);
+    assert.equal(db.markAllSessionsRead().updated, 1);
+    assert.equal(db.getSession('acme/beta#3')?.unread_count, 0);
+
+    // Re-seed unread across both projects for MCP stdio app_mark_all_read verification
+    db.updateSessionFlags('acme/alpha#1', { unread_count: 2 });
+    db.updateSessionFlags('acme/beta#3', { unread_count: 5 });
+
+    const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+    mcpChild = spawn(process.execPath, [serverPath], {
+      env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const rpc = createJsonRpcClient(mcpChild);
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: 'gw-mark-read-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const rpcRes = await rpc.request('tools/call', {
+      name: 'app_mark_all_read',
+      arguments: { projectId: 'proj-alpha', paneId: 'pane-mark-1' },
+    });
+    assert.equal(rpcRes.structuredContent.markAllReadResult.updated, 1);
+    assert.equal(db.getSession('acme/alpha#1')?.unread_count, 0);
+    assert.equal(db.getSession('acme/beta#3')?.unread_count, 5);
+
+    const sidebarSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'session-sidebar.tsx'),
+      'utf8'
+    );
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+    assert.ok(sidebarSrc.includes('全部标为已读'));
+    assert.ok(distHtml.includes('gw-mark-all-read-btn'));
+    assert.ok(!distHtml.includes('\u00b7'));
+  } finally {
+    if (mcpChild && !mcpChild.killed) {
+      mcpChild.kill('SIGTERM');
+    }
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

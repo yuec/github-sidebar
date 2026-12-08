@@ -274,6 +274,9 @@ export interface UiPayload {
     triggered?: boolean;
     reason?: string;
   };
+  markAllReadResult?: {
+    updated: number;
+  };
 }
 
 export interface DiagnosticsPayload {

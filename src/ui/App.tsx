@@ -7,6 +7,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import {
   AlertTriangle,
+  CheckCheck,
   GitBranch,
   Loader2,
   MessageSquareDashed,
@@ -68,7 +69,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.9';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.10';
 
 const PANE_ID =
   globalThis.crypto?.randomUUID?.() ||
@@ -137,6 +138,7 @@ export default function WakeupApp() {
   const [expandedBotIds, setExpandedBotIds] = React.useState<Record<string, boolean>>({});
   const [speakerFilter, setSpeakerFilter] = React.useState('');
   const [syncingAll, setSyncingAll] = React.useState(false);
+  const [markingAllRead, setMarkingAllRead] = React.useState(false);
   const [bootPhase, setBootPhase] = React.useState<'connecting' | 'loading' | 'ready' | 'error'>(
     'connecting'
   );
@@ -999,6 +1001,33 @@ export default function WakeupApp() {
     }
   };
 
+  const handleMarkAllRead = async (project?: ProjectConfig | null) => {
+    setMarkingAllRead(true);
+    try {
+      const payload: Record<string, unknown> = { paneId: PANE_ID };
+      if (project?.id) {
+        payload.projectId = project.id;
+      } else if (scopedProjects.length === 1) {
+        payload.projectId = scopedProjects[0].id;
+      } else if (repoScope !== 'all') {
+        payload.projectIds = scopedProjects.map((p) => p.id);
+      }
+      const res = await callAppTool('app_mark_all_read', payload);
+      const updated = Number(res?.markAllReadResult?.updated || 0);
+      showToast(updated > 0 ? `已将 ${updated} 条会话标为已读` : '当前没有未读会话');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/app_mark_all_read|unknown tool|not found/i.test(msg)) {
+        setLegacyServerDetected(true);
+        showToast('当前后台 MCP 服务为旧版，请在插件管理中停用再启用 GitHub Wakeup 后重试');
+      } else {
+        showToast(`标记已读失败: ${msg}`);
+      }
+    } finally {
+      setMarkingAllRead(false);
+    }
+  };
+
   const handleAttachContextOnly = async () => {
     if (!capabilities?.updateModelContext || !visibleActiveSession) return;
     const recent = timeline
@@ -1293,7 +1322,10 @@ export default function WakeupApp() {
       : undefined;
 
   const isBooting = bootPhase === 'connecting' || bootPhase === 'loading';
-  const showTopProgress = isBooting || syncingAll || loadingSession;
+  const showTopProgress = isBooting || syncingAll || loadingSession || markingAllRead;
+  const scopedUnreadSessionsCount = sessions.filter(
+    (s) => scopedProjectIds.has(s.project_id) && s.unread_count > 0
+  ).length;
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -1353,6 +1385,21 @@ export default function WakeupApp() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            <Button
+              id="gw-mark-all-read-btn"
+              variant="ghost"
+              size="icon"
+              disabled={markingAllRead || scopedUnreadSessionsCount === 0}
+              title={
+                scopedUnreadSessionsCount > 0
+                  ? `一键全部已读 (${scopedUnreadSessionsCount} 条未读会话)`
+                  : '当前无未读会话'
+              }
+              aria-label="全部标为已读"
+              onClick={() => void handleMarkAllRead(null)}
+            >
+              <CheckCheck className="h-4 w-4" />
+            </Button>
             <Button
               variant="ghost"
               size="icon"
@@ -1586,6 +1633,8 @@ export default function WakeupApp() {
             legacyWakeAgentIds={legacyWakeAgentIds}
             onSelectSession={handleSelectSession}
             onSyncProject={handleSyncProject}
+            onMarkAllRead={(proj) => void handleMarkAllRead(proj ?? null)}
+            markingAllRead={markingAllRead}
             onConfigureProject={(proj) => {
               setSheetTab('projects');
               if (!proj.isDemo) {

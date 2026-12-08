@@ -1474,6 +1474,35 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_mark_all_read',
+  {
+    title: 'App Mark All Sessions Read',
+    description: 'Internal UI action to mark all unread sessions as read within the specified repo scope.',
+    inputSchema: {
+      projectId: z.string().optional(),
+      projectIds: z.array(z.string()).optional(),
+      paneId: z.string().optional(),
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  async (args = {}, extra = {}) => {
+    const db = getDb();
+    const cfg = loadConfig();
+    const markAllReadResult = db.markAllSessionsRead({
+      projectId: args.projectId || null,
+      projectIds: args.projectIds || null,
+    });
+    return {
+      content: [{ type: 'text', text: `marked ${markAllReadResult.updated} read` }],
+      structuredContent: {
+        ...buildUiState(db, cfg, { paneId: args.paneId || null, extra }),
+        markAllReadResult,
+      },
+    };
+  }
+);
+
+server.registerTool(
   'app_bind_issue_session',
   {
     title: 'App Bind Issue Session',
