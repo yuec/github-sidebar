@@ -114,7 +114,7 @@ export function SettingsSheet({
   onTogglePaneReceive,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.14',
+  clientVersion = '1.6.15',
   sidecar,
   ghAuth,
   agentApi,
@@ -653,7 +653,9 @@ export function SettingsSheet({
                           if (!effectiveLockedProjectId) {
                             return (
                               <span className="text-muted-foreground">
-                                当前为只读浏览模式，不会认领或注入任何仓库的唤醒消息；点击上方某个仓库即可锁定并由本窗格独占接收。
+                                {workspaceSource !== 'conversation' && repoScope === 'auto'
+                                  ? '当前为只读浏览模式：宿主未透传本窗格所属会话 ID（当前展示的是最近活跃会话的参考仓库），为防跨对话误投递不会自动锁仓。请点击上方仓库按钮手动锁定，或在对话中让 Agent 打开侧栏以绑定当前会话。'
+                                  : '当前为只读浏览模式，不会认领或注入任何仓库的唤醒消息；点击上方某个仓库即可锁定并由本窗格独占接收。'}
                               </span>
                             );
                           }
@@ -1097,6 +1099,38 @@ export function SettingsSheet({
                       {diagSidecar ? `${diagSidecar.status} (PID ${diagSidecar.pid || '-'})` : '未启动'}
                     </span>
                   </div>
+                  {(() => {
+                    const hostCtx = diagnostics?.hostContext;
+                    const exactConv = workspaceSource === 'conversation' || Boolean(hostCtx?.hasConversationId);
+                    const shortDiagConv =
+                      workspaceSource === 'conversation' && activeWorkspace?.conversationId
+                        ? activeWorkspace.conversationId.slice(0, 8)
+                        : '';
+                    const metaSummary = `metaKeys: ${
+                      hostCtx?.metaKeys?.length ? hostCtx.metaKeys.join(', ') : 'none'
+                    }`;
+                    return (
+                      <div
+                        id="gw-host-context-diag"
+                        className="flex items-center justify-between gap-2 rounded-lg border bg-background px-2.5 py-1.5 text-xs"
+                      >
+                        <span className="shrink-0 whitespace-nowrap">会话上下文透传</span>
+                        <span
+                          className={cn(
+                            'min-w-0 truncate font-mono text-[11px]',
+                            exactConv
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-muted-foreground'
+                          )}
+                          title={metaSummary}
+                        >
+                          {exactConv
+                            ? `精确绑定 (${shortDiagConv || hostCtx?.source || 'conversation'})`
+                            : `未透传 (global_active, roots:${hostCtx ? (hostCtx.supportsRoots ? '支持' : '无') : '待检'})`}
+                        </span>
+                      </div>
+                    );
+                  })()}
                   {(() => {
                     const suppressedAuthErr =
                       diagSidecar?.lastError &&

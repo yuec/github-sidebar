@@ -95,11 +95,31 @@ function computeHeartbeatHealth(project, hbState) {
   };
 }
 
-function extractCallConversationId(extra) {
-  const meta = extra?._meta;
-  return String(
-    meta?.conversationId || meta?.['com.google.antigravity/conversationId'] || ''
-  ).trim();
+function normalizeConversationId(raw) {
+  const value = String(raw || '').trim();
+  if (!value || value.length > 128 || !/^[a-zA-Z0-9._:-]+$/.test(value)) return '';
+  return value;
+}
+
+function inspectCallConversationId(extra, args = null) {
+  const argConvId = normalizeConversationId(args?.conversationId);
+  const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
+  const metaKeys = meta ? Object.keys(meta).slice(0, 20) : [];
+  if (argConvId) {
+    return { conversationId: argConvId, source: 'arg', metaKeys };
+  }
+  const metaConvId =
+    normalizeConversationId(meta?.conversationId) ||
+    normalizeConversationId(meta?.['com.google.antigravity/conversationId']) ||
+    normalizeConversationId(meta?.['com.google.antigravity/message']?.conversationId);
+  if (metaConvId) {
+    return { conversationId: metaConvId, source: 'meta', metaKeys };
+  }
+  return { conversationId: '', source: 'none', metaKeys };
+}
+
+function extractCallConversationId(extra, args = null) {
+  return inspectCallConversationId(extra, args).conversationId;
 }
 
 function normalizeUiScope(raw) {
@@ -108,11 +128,11 @@ function normalizeUiScope(raw) {
   return value;
 }
 
-function resolveSavedRepoScope(db, cfg, { activeWorkspace = null, extra = null } = {}) {
+function resolveSavedRepoScope(db, cfg, { activeWorkspace = null, extra = null, conversationId = '' } = {}) {
   const realProjects = Array.isArray(cfg?.projects) ? cfg.projects : [];
   const isValidScope = (scope) =>
     scope === 'auto' || scope === 'all' || realProjects.some((p) => p.id === scope);
-  const callConvId = extractCallConversationId(extra);
+  const callConvId = extractCallConversationId(extra, { conversationId });
   if (callConvId) {
     const convScope = normalizeUiScope(db.getKv(`pane_ui_scope:${callConvId}`, ''));
     if (convScope && isValidScope(convScope)) {
@@ -133,17 +153,18 @@ function resolveSavedRepoScope(db, cfg, { activeWorkspace = null, extra = null }
   return '';
 }
 
-function resolveWorkspaceContext(db, extra) {
-  const callConvId = extractCallConversationId(extra);
+function resolveWorkspaceContext(db, extra, conversationId = '') {
+  const callConvId = extractCallConversationId(extra, { conversationId });
   if (callConvId) {
     const perConv = db.getKv(`workspace_context:${callConvId}`, null);
     if (perConv) {
-      return { activeWorkspace: perConv, workspaceSource: 'conversation' };
+      return { activeWorkspace: perConv, workspaceSource: 'conversation', boundConversationId: callConvId };
     }
   }
   return {
     activeWorkspace: db.getKv('active_workspace_context', null),
     workspaceSource: 'global_active',
+    boundConversationId: callConvId,
   };
 }
 
@@ -304,13 +325,17 @@ function formatSessionTranscript(session, timeline = []) {
   return lines.join('\n');
 }
 
-function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null } = {}) {
+function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null, conversationId = '' } = {}) {
   if (cfg.demoMode && !cfg.demoCleared && cfg.projects.length === 0) {
     ensureDemoData(db);
   }
 
-  const { activeWorkspace, workspaceSource } = resolveWorkspaceContext(db, extra);
-  const savedRepoScope = resolveSavedRepoScope(db, cfg, { activeWorkspace, extra });
+  const { activeWorkspace, workspaceSource, boundConversationId } = resolveWorkspaceContext(
+    db,
+    extra,
+    conversationId
+  );
+  const savedRepoScope = resolveSavedRepoScope(db, cfg, { activeWorkspace, extra, conversationId });
   const projects = getEffectiveProjects(db, cfg, activeWorkspace);
   const cachedAuth = db.getKv('gh_auth_cache', null);
   const rawSessions = db.listSessions({ limit: 300 });
@@ -362,6 +387,7 @@ function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null }
     },
     activeWorkspace,
     workspaceSource,
+    boundConversationId,
     savedRepoScope,
     lastDetectedWorkspace: db.getKv('last_detected_workspace_context', null),
     hasLegacyWakeAgents: listLegacyWakeAgents().length > 0,
@@ -595,11 +621,12 @@ async function collectCallWorkspacePaths({ workspacePath, extra } = {}) {
   return Array.from(new Set(candidatePaths.map((p) => String(p || '').trim()).filter(Boolean)));
 }
 
-async function detectWorkspaceFromCall(db, { workspacePath, extra } = {}) {
+async function detectWorkspaceFromCall(db, { workspacePath, extra, conversationId = '' } = {}) {
   const candidatePaths = await collectCallWorkspacePaths({ workspacePath, extra });
   if (candidatePaths.length === 0) return null;
-  const meta = extra?._meta;
-  const convId = String(meta?.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+  const convId =
+    extractCallConversationId(extra, { conversationId }) ||
+    String(process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   return ensureWorkspaceProjectsRegistered(db, candidatePaths, { conversationId: convId });
 }
 
@@ -613,6 +640,7 @@ server.registerTool(
       projectId: z.string().optional().describe('Optional project ID to focus.'),
       sessionKey: z.string().optional().describe('Optional session key (owner/repo#number) to focus.'),
       workspacePath: z.string().optional().describe('Optional local workspace path to auto-detect and register git repository.'),
+      conversationId: z.string().optional().describe('Optional current Antigravity conversationId to bind this side pane to its own workspace.'),
     },
     _meta: {
       ui: { resourceUri: APP_URI },
@@ -626,7 +654,11 @@ server.registerTool(
   },
   async (args = {}, extra = {}) => {
     const db = getDb();
-    await detectWorkspaceFromCall(db, { workspacePath: args.workspacePath, extra }).catch(() => {});
+    await detectWorkspaceFromCall(db, {
+      workspacePath: args.workspacePath,
+      extra,
+      conversationId: args.conversationId,
+    }).catch(() => {});
     const cfg = loadConfig();
     if (cfg.demoMode && !cfg.demoCleared && cfg.projects.length === 0) {
       ensureDemoData(db);
@@ -643,7 +675,7 @@ server.registerTool(
       db.setActiveView(args.projectId, projSessions[0]?.session_key || null);
     }
 
-    const state = buildUiState(db, cfg, { extra });
+    const state = buildUiState(db, cfg, { extra, conversationId: args.conversationId });
     const summary = [
       `GitHub Wakeup ready (${cfg.demoMode && cfg.projects.length === 0 ? 'Demo Mode' : 'Live Mode'}, wakeupEnabled=${cfg.wakeupEnabled}).`,
       `Projects: ${state.projects.length} | Cached sessions: ${state.sessions.length}.`,
@@ -1261,6 +1293,7 @@ server.registerTool(
       projectId: z.string().optional(),
       refreshAuth: z.boolean().optional(),
       workspacePath: z.string().optional(),
+      conversationId: z.string().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   },
@@ -1269,9 +1302,17 @@ server.registerTool(
     const cachedWs = db.getKv('active_workspace_context', null);
     const hasFreshWs = Boolean(cachedWs && Date.now() - Number(cachedWs.updatedAt || 0) < 60_000);
     if (!args.workspacePath && hasFreshWs) {
-      void detectWorkspaceFromCall(db, { workspacePath: args.workspacePath, extra }).catch(() => {});
+      void detectWorkspaceFromCall(db, {
+        workspacePath: args.workspacePath,
+        extra,
+        conversationId: args.conversationId,
+      }).catch(() => {});
     } else {
-      await detectWorkspaceFromCall(db, { workspacePath: args.workspacePath, extra }).catch(() => {});
+      await detectWorkspaceFromCall(db, {
+        workspacePath: args.workspacePath,
+        extra,
+        conversationId: args.conversationId,
+      }).catch(() => {});
     }
     const cfg = loadConfig();
     if (args.refreshAuth) {
@@ -1281,6 +1322,7 @@ server.registerTool(
       paneId: args.paneId || null,
       projectId: args.projectId || null,
       extra,
+      conversationId: args.conversationId,
     });
     return {
       content: [{ type: 'text', text: 'ok' }],
@@ -1299,6 +1341,7 @@ server.registerTool(
       paneId: z.string().min(1),
       projectId: z.string().optional(),
       sessionKey: z.string().optional(),
+      conversationId: z.string().optional(),
       uiScope: z.string().optional(),
       receiveWakeup: z.boolean().optional(),
       claimIfUnowned: z.boolean().optional(),
@@ -1322,7 +1365,7 @@ server.registerTool(
         ? rawUiScope
         : '';
     if (validUiScope) {
-      const callConvId = extractCallConversationId(extra);
+      const callConvId = extractCallConversationId(extra, args);
       if (callConvId) {
         db.setKv(`pane_ui_scope:${callConvId}`, validUiScope);
       }
@@ -1376,6 +1419,7 @@ server.registerTool(
       paneId: z.string().optional(),
       projectId: z.string().optional(),
       sessionKey: z.string().optional(),
+      conversationId: z.string().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   },
@@ -1424,6 +1468,7 @@ server.registerTool(
       paneId: cleanPane || null,
       projectId: lockedPid || null,
       extra,
+      conversationId: args.conversationId,
     });
     return {
       content: [{ type: 'text', text: 'updated' }],
@@ -1898,13 +1943,17 @@ server.registerTool(
     inputSchema: {
       workspacePath: z.string().optional(),
       force: z.boolean().optional(),
+      conversationId: z.string().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   },
   async (args = {}, extra = {}) => {
     const db = getDb();
     const cfgBefore = loadConfig();
+    const callConvId = extractCallConversationId(extra, args);
+    const perConvCtx = callConvId ? db.getKv(`workspace_context:${callConvId}`, null) : null;
     const activeCtx = db.getKv('active_workspace_context', null);
+    const primaryCtx = perConvCtx || activeCtx;
     const lastDetectedCtx = db.getKv('last_detected_workspace_context', null);
     const manualPath = String(args.workspacePath || '').trim();
 
@@ -1913,7 +1962,7 @@ server.registerTool(
         return {
           content: [{ type: 'text', text: 'invalid_path' }],
           structuredContent: {
-            ...buildUiState(db, cfgBefore, { extra }),
+            ...buildUiState(db, cfgBefore, { extra, conversationId: callConvId }),
             scanSummary: {
               detectedRepos: [],
               registeredCount: 0,
@@ -1926,7 +1975,7 @@ server.registerTool(
         };
       }
       const scanRes = ensureWorkspaceProjectsRegistered(db, [manualPath], {
-        conversationId: String(extractCallConversationId(extra) || activeCtx?.conversationId || ''),
+        conversationId: String(callConvId || activeCtx?.conversationId || ''),
         force: Boolean(args.force),
         updateActive: true,
       });
@@ -1934,7 +1983,7 @@ server.registerTool(
       return {
         content: [{ type: 'text', text: `detected:${scanRes.detectedRepos.length}` }],
         structuredContent: {
-          ...buildUiState(db, cfg, { extra }),
+          ...buildUiState(db, cfg, { extra, conversationId: callConvId }),
           scanSummary: {
             detectedRepos: scanRes.detectedRepos,
             unsupportedRepos: scanRes.context?.unsupportedRepos || [],
@@ -1954,8 +2003,8 @@ server.registerTool(
     if (callPaths.length > 0) {
       paths = callPaths;
       scanSource = 'call';
-    } else if (Array.isArray(activeCtx?.workspacePaths)) {
-      const activePaths = activeCtx.workspacePaths.filter((p) => isSafeScanDir(p));
+    } else if (Array.isArray(primaryCtx?.workspacePaths)) {
+      const activePaths = primaryCtx.workspacePaths.filter((p) => isSafeScanDir(p));
       if (activePaths.length > 0) {
         paths = activePaths;
         scanSource = 'active';
@@ -1986,7 +2035,7 @@ server.registerTool(
       return {
         content: [{ type: 'text', text: 'detected:0' }],
         structuredContent: {
-          ...buildUiState(db, cfgBefore, { extra }),
+          ...buildUiState(db, cfgBefore, { extra, conversationId: callConvId }),
           scanSummary: {
             detectedRepos: [],
             registeredCount: 0,
@@ -2001,8 +2050,8 @@ server.registerTool(
 
     const scanRes = ensureWorkspaceProjectsRegistered(db, paths, {
       conversationId: String(
-        extractCallConversationId(extra) ||
-          (scanSource === 'recent' ? lastDetectedCtx?.conversationId : activeCtx?.conversationId) ||
+        callConvId ||
+          (scanSource === 'recent' ? lastDetectedCtx?.conversationId : primaryCtx?.conversationId) ||
           ''
       ),
       force: Boolean(args.force),
@@ -2012,7 +2061,7 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: `detected:${scanRes.detectedRepos.length}` }],
       structuredContent: {
-        ...buildUiState(db, cfg, { extra }),
+        ...buildUiState(db, cfg, { extra, conversationId: callConvId }),
         scanSummary: {
           detectedRepos: scanRes.detectedRepos,
           unsupportedRepos: scanRes.context?.unsupportedRepos || [],
@@ -2294,14 +2343,16 @@ server.registerTool(
       defaultReviewer: z.string().optional(),
       prInboxNumber: z.number().optional(),
       watchWorkflow: z.boolean().optional(),
+      conversationId: z.string().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   },
-  async (args = {}) => {
+  async (args = {}, extra = {}) => {
     const db = getDb();
     const cfg = loadConfig();
     const ghAuth = await checkGhAuth({ db });
     db.setKv('gh_auth_cache', { ...ghAuth, checkedAt: Date.now() });
+    const convInfo = inspectCallConversationId(extra, args);
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
@@ -2311,6 +2362,12 @@ server.registerTool(
         dataDir: getDataDir(),
         configPath: getConfigPath(),
         workflowYaml: getWorkflowYamlTemplate(args),
+        hostContext: {
+          hasConversationId: Boolean(convInfo.conversationId),
+          source: convInfo.source,
+          metaKeys: convInfo.metaKeys,
+          supportsRoots: Boolean(server.server.getClientCapabilities?.()?.roots),
+        },
       },
     };
   }

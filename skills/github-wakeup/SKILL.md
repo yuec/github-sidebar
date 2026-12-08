@@ -10,7 +10,7 @@ Use the `github-wakeup_wakeup` MCP server tools to inspect and manage GitHub Wak
 ## Core Workflows
 
 1. **Open or focus the GitHub Wakeup UI**:
-   - Call `open_github_wakeup` (optionally with `projectId`, `sessionKey`, or `workspacePath`) to open the responsive Issue/PR sidebar or full-page view and prioritize the active workspace repository.
+   - Call `open_github_wakeup` (optionally with `projectId`, `sessionKey`, `conversationId`, or `workspacePath`) to open the responsive Issue/PR sidebar or full-page view and prioritize the active workspace repository. When opening the sidebar from inside an interactive conversation, pass its `conversationId` (and active `workspacePath` when bound to a workspace) so the side pane binds strictly to that conversation (`workspaceSource: 'conversation'`) and can auto-lock single-repo workspaces without cross-conversation interference.
 2. **List projects and Issue/PR sessions**:
    - Call `gh_wakeup_list_projects` to view configured repositories (including read-only auto-detected workspace repos), agent IDs, route modes, `wakeupEnabled` status, and heartbeat health.
    - Call `gh_wakeup_list_sessions` (`filter`: `all` | `pending` | `unread` | `issue` | `pr` | `closed`, `query`, `projectId`) to locate active Issue/PR sessions (search covers numbers, titles, labels, and cached timeline bodies).

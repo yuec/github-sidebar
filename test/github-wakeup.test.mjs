@@ -4688,3 +4688,316 @@ test('unbound workspace stays browse-only without blocking banner and persists m
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('empty SessionStart never hijacks active workspace and explicit conversationId binds side-pane + diagnostics cleanly', async () => {
+  const tmpData = makeTempDir('gw-sessionstart-conv-');
+  const tmpFgRepo = makeTempDir('gw-ss-fg-');
+  const tmpBgRepo = makeTempDir('gw-ss-bg-');
+  execFileSync('git', ['init'], { cwd: tmpFgRepo, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/fg-org/repo-fg.git'], {
+    cwd: tmpFgRepo,
+    stdio: 'ignore',
+  });
+  execFileSync('git', ['init'], { cwd: tmpBgRepo, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/bg-org/repo-bg.git'], {
+    cwd: tmpBgRepo,
+    stdio: 'ignore',
+  });
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { loadConfig, saveConfig, upsertProjectConfig } = await import('../src/shared/config.mjs');
+  const { shouldPromoteWorkspaceActive } = await import('../src/shared/workspace.mjs');
+
+  const prevFg = { conversationId: 'conv-fg' };
+
+  // 1. Unit checks on shouldPromoteWorkspaceActive for SessionStart
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-bg-empty', hookEventName: 'SessionStart', lastUserInput: '' },
+      null,
+      prevFg
+    ),
+    false
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-bg-missing', hookEventName: 'SessionStart' },
+      null,
+      prevFg
+    ),
+    false
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-bg-space', hookEventName: 'SessionStart', lastUserInput: '   \n\t ' },
+      null,
+      prevFg
+    ),
+    false
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-first', hookEventName: 'SessionStart', lastUserInput: '' },
+      null,
+      null
+    ),
+    true
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-fg', hookEventName: 'SessionStart', lastUserInput: '' },
+      prevFg,
+      prevFg
+    ),
+    true
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-user', hookEventName: 'SessionStart', lastUserInput: '打开新功能' },
+      null,
+      prevFg
+    ),
+    true
+  );
+  assert.equal(
+    shouldPromoteWorkspaceActive(
+      { conversationId: 'conv-wake', hookEventName: 'SessionStart', lastUserInput: '[GitHub Wakeup] acme/one#1' },
+      null,
+      prevFg
+    ),
+    false
+  );
+
+  const runHook = (payload) =>
+    new Promise((resolve, reject) => {
+      const hookProc = spawn(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'workspace-hook.mjs')], {
+        env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      hookProc.stderr.setEncoding('utf8');
+      hookProc.stderr.on('data', (d) => {
+        stderr += d;
+      });
+      hookProc.on('error', reject);
+      hookProc.on('exit', (code) => resolve({ code, stderr }));
+      hookProc.stdin.end(JSON.stringify(payload));
+    });
+
+  let db = null;
+  let mcpChild = null;
+  try {
+    // 2. Real workspace-hook.mjs flow
+    const hFg = await runHook({
+      conversationId: 'conv-fg',
+      hookEventName: 'SessionStart',
+      lastUserInput: '开始处理 fg-org',
+      workspacePaths: [tmpFgRepo],
+      cwd: tmpFgRepo,
+    });
+    assert.equal(hFg.code, 0, hFg.stderr);
+
+    const hBgEmpty = await runHook({
+      conversationId: 'conv-bg-empty',
+      hookEventName: 'SessionStart',
+      lastUserInput: '',
+      workspacePaths: [tmpBgRepo],
+      cwd: tmpBgRepo,
+    });
+    assert.equal(hBgEmpty.code, 0, hBgEmpty.stderr);
+
+    db = openDatabase();
+    const activeAfterEmpty = db.getKv('active_workspace_context', null);
+    assert.equal(activeAfterEmpty?.conversationId, 'conv-fg');
+    assert.equal(activeAfterEmpty?.detectedRepos?.[0]?.repo, 'fg-org/repo-fg');
+
+    const bgCtx = db.getKv('workspace_context:conv-bg-empty', null);
+    assert.equal(bgCtx?.detectedRepos?.[0]?.repo, 'bg-org/repo-bg');
+    assert.ok(loadConfig().projects.some((p) => p.repo === 'bg-org/repo-bg'));
+    db.close();
+    db = null;
+
+    const hBgPrompt = await runHook({
+      conversationId: 'conv-bg-empty',
+      hookEventName: 'PreInvocation',
+      lastUserInput: '切到后台仓库修复',
+      workspacePaths: [tmpBgRepo],
+      cwd: tmpBgRepo,
+    });
+    assert.equal(hBgPrompt.code, 0, hBgPrompt.stderr);
+
+    db = openDatabase();
+    const activeAfterPrompt = db.getKv('active_workspace_context', null);
+    assert.equal(activeAfterPrompt?.conversationId, 'conv-bg-empty');
+    assert.equal(activeAfterPrompt?.detectedRepos?.[0]?.repo, 'bg-org/repo-bg');
+
+    // 3. Seed sanitized acme/one & acme/two contexts for MCP conversationId binding tests
+    saveConfig({
+      demoMode: false,
+      demoCleared: true,
+      wakeupEnabled: true,
+      notifyDesktop: true,
+      defaultPollIntervalSec: 30,
+    });
+    upsertProjectConfig({
+      id: 'acme-one',
+      repo: 'acme/one',
+      alias: 'one',
+      agentId: 'alice',
+      routeMode: 'active-pane',
+      enabled: true,
+      wakeupEnabled: true,
+    });
+    upsertProjectConfig({
+      id: 'acme-two',
+      repo: 'acme/two',
+      alias: 'two',
+      agentId: 'bob',
+      routeMode: 'active-pane',
+      enabled: true,
+      wakeupEnabled: true,
+    });
+
+    const now = Date.now();
+    db.setKv('workspace_context:conv-bound-a', {
+      conversationId: 'conv-bound-a',
+      workspacePaths: ['/tmp/acme-one'],
+      detectedRepos: [{ repo: 'acme/one', rootDir: '/tmp/acme-one', alias: 'one' }],
+      unsupportedRepos: [],
+      projectIds: ['acme-one'],
+      updatedAt: now,
+    });
+    const otherWs = {
+      conversationId: 'conv-other',
+      workspacePaths: ['/tmp/acme-two'],
+      detectedRepos: [{ repo: 'acme/two', rootDir: '/tmp/acme-two', alias: 'two' }],
+      unsupportedRepos: [],
+      projectIds: ['acme-two'],
+      updatedAt: now,
+    };
+    db.setKv('workspace_context:conv-other', otherWs);
+    db.setKv('active_workspace_context', otherWs);
+    db.close();
+    db = null;
+
+    const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+    mcpChild = spawn(process.execPath, [serverPath], {
+      env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const rpc = createJsonRpcClient(mcpChild);
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: 'gw-conv-bind-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const openBound = await rpc.request('tools/call', {
+      name: 'open_github_wakeup',
+      arguments: { conversationId: 'conv-bound-a' },
+    });
+    assert.equal(openBound.structuredContent.boundConversationId, 'conv-bound-a');
+    assert.equal(openBound.structuredContent.workspaceSource, 'conversation');
+    assert.equal(openBound.structuredContent.activeWorkspace?.conversationId, 'conv-bound-a');
+
+    const bootBound = await rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-b1', refreshAuth: false, conversationId: 'conv-bound-a' },
+    });
+    assert.equal(bootBound.structuredContent.boundConversationId, 'conv-bound-a');
+    assert.equal(bootBound.structuredContent.workspaceSource, 'conversation');
+
+    const pollBound = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-b1', lastSeq: -1, conversationId: 'conv-bound-a' },
+    });
+    assert.equal(pollBound.structuredContent.changed, true);
+    assert.equal(pollBound.structuredContent.workspaceSource, 'conversation');
+    assert.equal(pollBound.structuredContent.boundConversationId, 'conv-bound-a');
+
+    const scopeBound = await rpc.request('tools/call', {
+      name: 'app_set_pane_scope',
+      arguments: {
+        paneId: 'pane-b1',
+        projectId: 'acme-one',
+        claimIfUnowned: true,
+        uiScope: 'acme-one',
+        conversationId: 'conv-bound-a',
+      },
+    });
+    assert.equal(scopeBound.structuredContent.savedRepoScope, 'acme-one');
+
+    const bootBoundSaved = await rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-b1', refreshAuth: false, conversationId: 'conv-bound-a' },
+    });
+    assert.equal(bootBoundSaved.structuredContent.savedRepoScope, 'acme-one');
+    assert.equal(bootBoundSaved.structuredContent.workspaceSource, 'conversation');
+
+    const bootGlobal = await rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-global', refreshAuth: false },
+    });
+    assert.equal(bootGlobal.structuredContent.workspaceSource, 'global_active');
+    assert.equal(bootGlobal.structuredContent.boundConversationId, '');
+    assert.equal(bootGlobal.structuredContent.activeWorkspace?.conversationId, 'conv-other');
+    assert.equal(bootGlobal.structuredContent.savedRepoScope, '');
+
+    const bootInvalid = await rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-invalid', refreshAuth: false, conversationId: '../bad conv' },
+    });
+    assert.equal(bootInvalid.structuredContent.boundConversationId, '');
+    assert.equal(bootInvalid.structuredContent.workspaceSource, 'global_active');
+
+    const diagBound = await rpc.request('tools/call', {
+      name: 'app_get_diagnostics',
+      arguments: { conversationId: 'conv-bound-a' },
+    });
+    assert.equal(diagBound.structuredContent.hostContext?.hasConversationId, true);
+    assert.equal(diagBound.structuredContent.hostContext?.source, 'arg');
+    assert.equal(typeof diagBound.structuredContent.hostContext?.supportsRoots, 'boolean');
+    assert.ok(Array.isArray(diagBound.structuredContent.hostContext?.metaKeys));
+
+    const diagUnbound = await rpc.request('tools/call', {
+      name: 'app_get_diagnostics',
+      arguments: {},
+    });
+    assert.equal(diagUnbound.structuredContent.hostContext?.hasConversationId, false);
+    assert.equal(diagUnbound.structuredContent.hostContext?.source, 'none');
+    assert.equal(typeof diagUnbound.structuredContent.hostContext?.supportsRoots, 'boolean');
+    assert.ok(Array.isArray(diagUnbound.structuredContent.hostContext?.metaKeys));
+
+    // 4. UI source & bundle checks
+    const appSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'src', 'ui', 'App.tsx'), 'utf8');
+    const sheetSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'settings-sheet.tsx'),
+      'utf8'
+    );
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+
+    assert.ok(appSrc.includes('boundConversationIdRef'));
+    assert.ok(appSrc.includes('ignoreGlobalWorkspaceOverwrite'));
+    assert.ok(sheetSrc.includes('会话上下文透传'));
+    assert.ok(sheetSrc.includes('宿主未透传本窗格所属会话 ID'));
+    assert.ok(distHtml.includes('gw-host-context-diag'));
+    assert.ok(!distHtml.includes('\u00b7'));
+    assert.ok(!sheetSrc.includes('\u00b7'));
+  } finally {
+    if (db) db.close();
+    if (mcpChild && !mcpChild.killed) {
+      mcpChild.kill('SIGTERM');
+      await new Promise((resolve) => mcpChild.once('exit', resolve));
+    }
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpFgRepo, { recursive: true, force: true });
+    fs.rmSync(tmpBgRepo, { recursive: true, force: true });
+  }
+});

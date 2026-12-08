@@ -381,7 +381,7 @@ export function shouldPromoteWorkspaceActive(payload = {}, cached = null, prevAc
   const isAutomated = /^\[(GitHub Wakeup|Slack|Notice|Message|System|plan review)\]/i.test(sig);
 
   if (eventName === 'SessionStart') {
-    return !isAutomated;
+    return Boolean(sig && !isAutomated);
   }
   if (eventName === 'PreInvocation' && hasInput) {
     return Boolean(sig && !isAutomated && sig !== String(cached?.lastUserInputSig || ''));

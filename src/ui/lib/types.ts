@@ -246,6 +246,7 @@ export interface UiPayload {
   config?: GlobalConfig;
   activeWorkspace?: WorkspaceContext | null;
   workspaceSource?: 'conversation' | 'global_active' | string;
+  boundConversationId?: string;
   savedRepoScope?: string;
   lastDetectedWorkspace?: WorkspaceContext | null;
   hasLegacyWakeAgents?: boolean;
@@ -300,6 +301,12 @@ export interface DiagnosticsPayload {
   dataDir?: string;
   configPath?: string;
   workflowYaml?: string;
+  hostContext?: {
+    hasConversationId: boolean;
+    source: 'arg' | 'meta' | 'none';
+    metaKeys: string[];
+    supportsRoots: boolean;
+  };
 }
 
 export interface ImportPreviewPayload {

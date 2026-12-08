@@ -70,7 +70,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.14';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.15';
 
 function compareSemver(a: string, b: string): number {
   const pa = String(a || '')
@@ -235,6 +235,14 @@ export default function WakeupApp() {
   const scopeEpochRef = React.useRef(0);
   const hydratedScopeRef = React.useRef(false);
   const userChangedScopeRef = React.useRef(false);
+  const boundConversationIdRef = React.useRef<string>('');
+
+  const captureBoundConversationId = React.useCallback((raw: unknown) => {
+    const val = String(raw || '').trim();
+    if (val && val.length <= 128 && /^[a-zA-Z0-9._:-]+$/.test(val)) {
+      boundConversationIdRef.current = val;
+    }
+  }, []);
 
   activeSessionRef.current = activeSession;
   projectsRef.current = projects;
@@ -330,8 +338,20 @@ export default function WakeupApp() {
       );
     }
     if (Array.isArray(data.sessions)) setSessions(data.sessions);
-    if ('activeWorkspace' in data) setActiveWorkspace(data.activeWorkspace ?? null);
-    if (typeof data.workspaceSource === 'string') setWorkspaceSource(data.workspaceSource);
+    const incomingBoundConv =
+      typeof data.boundConversationId === 'string' ? data.boundConversationId.trim() : '';
+    if (incomingBoundConv) {
+      captureBoundConversationId(incomingBoundConv);
+    }
+    const ignoreGlobalWorkspaceOverwrite = Boolean(
+      boundConversationIdRef.current &&
+        !incomingBoundConv &&
+        data.workspaceSource === 'global_active'
+    );
+    if (!ignoreGlobalWorkspaceOverwrite) {
+      if ('activeWorkspace' in data) setActiveWorkspace(data.activeWorkspace ?? null);
+      if (typeof data.workspaceSource === 'string') setWorkspaceSource(data.workspaceSource);
+    }
     if ('lastDetectedWorkspace' in data) setLastDetectedWorkspace(data.lastDetectedWorkspace ?? null);
     if (typeof data.hasLegacyWakeAgents === 'boolean') setHasLegacyWakeAgents(data.hasLegacyWakeAgents);
     if (Array.isArray(data.legacyWakeAgentIds)) setLegacyWakeAgentIds(data.legacyWakeAgentIds);
@@ -350,7 +370,7 @@ export default function WakeupApp() {
     if (data.pluginVersion) setServerPluginVersion(data.pluginVersion);
     if (data.serverVersion) setServerBootVersion(data.serverVersion);
     if (typeof data.seq === 'number') seqRef.current = data.seq;
-  }, []);
+  }, [captureBoundConversationId]);
 
   const callAppTool = React.useCallback(
     async (
@@ -434,6 +454,9 @@ export default function WakeupApp() {
           paneId: PANE_ID,
           projectId: targetProjectId || undefined,
           sessionKey: activeSessionRef.current?.session_key || undefined,
+          ...(boundConversationIdRef.current
+            ? { conversationId: boundConversationIdRef.current }
+            : {}),
         },
         { applyPayload: false }
       );
@@ -502,7 +525,9 @@ export default function WakeupApp() {
     };
 
     (async () => {
-      mcpApp.ontoolinput = () => {};
+      mcpApp.ontoolinput = (params) => {
+        captureBoundConversationId(params?.arguments?.conversationId);
+      };
       mcpApp.ontoolresult = (result) => {
         const structured = result?.structuredContent as UiPayload | undefined;
         if (structured) {
@@ -531,7 +556,13 @@ export default function WakeupApp() {
       applyThemeContext(mcpApp.getHostContext());
 
       try {
-        await callAppTool('app_bootstrap', { paneId: PANE_ID, refreshAuth: false });
+        await callAppTool('app_bootstrap', {
+          paneId: PANE_ID,
+          refreshAuth: false,
+          ...(boundConversationIdRef.current
+            ? { conversationId: boundConversationIdRef.current }
+            : {}),
+        });
         if (!alive) return;
         setInitError(null);
         setBootPhase('ready');
@@ -557,12 +588,19 @@ export default function WakeupApp() {
         void mcpApp
           .callServerTool({
             name: 'app_set_pane_scope',
-            arguments: { paneId: PANE_ID, projectId: '', receiveWakeup: false },
+            arguments: {
+              paneId: PANE_ID,
+              projectId: '',
+              receiveWakeup: false,
+              ...(boundConversationIdRef.current
+                ? { conversationId: boundConversationIdRef.current }
+                : {}),
+            },
           })
           .catch(() => {});
       }
     };
-  }, [callAppTool, mcpApp, mergePayload, pollLoop, showToast]);
+  }, [callAppTool, captureBoundConversationId, mcpApp, mergePayload, pollLoop, showToast]);
 
   const handleRetryBootstrap = React.useCallback(async () => {
     if (!connectedRef.current) {
@@ -573,7 +611,13 @@ export default function WakeupApp() {
     setBootSlow(false);
     setBootPhase('loading');
     try {
-      await callAppTool('app_bootstrap', { paneId: PANE_ID, refreshAuth: false });
+      await callAppTool('app_bootstrap', {
+        paneId: PANE_ID,
+        refreshAuth: false,
+        ...(boundConversationIdRef.current
+          ? { conversationId: boundConversationIdRef.current }
+          : {}),
+      });
       setBootPhase('ready');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -746,6 +790,9 @@ export default function WakeupApp() {
           paneId: PANE_ID,
           projectId: cleanPid,
           sessionKey: activeSessionRef.current?.session_key || undefined,
+          ...(boundConversationIdRef.current
+            ? { conversationId: boundConversationIdRef.current }
+            : {}),
           ...(uiScope ? { uiScope } : {}),
           ...scopeOpts,
         });
@@ -1502,6 +1549,9 @@ export default function WakeupApp() {
       const res = await callAppTool('app_scan_workspace', {
         workspacePath: scanPath,
         force: true,
+        ...(boundConversationIdRef.current
+          ? { conversationId: boundConversationIdRef.current }
+          : {}),
       });
       const summary = res?.scanSummary;
       if (summary?.reason === 'invalid_path') {
@@ -1573,9 +1623,18 @@ export default function WakeupApp() {
       } = {}
     ) => {
       try {
-        const res = (await callAppTool('app_get_diagnostics', tplOpts, {
-          applyPayload: false,
-        })) as DiagnosticsPayload | undefined;
+        const res = (await callAppTool(
+          'app_get_diagnostics',
+          {
+            ...tplOpts,
+            ...(boundConversationIdRef.current
+              ? { conversationId: boundConversationIdRef.current }
+              : {}),
+          },
+          {
+            applyPayload: false,
+          }
+        )) as DiagnosticsPayload | undefined;
         if (res) {
           setDiagnostics(res);
           if (res.ghAuth) setGhAuth(res.ghAuth);
