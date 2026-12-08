@@ -114,7 +114,7 @@ export function SettingsSheet({
   onTogglePaneReceive,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.7',
+  clientVersion = '1.6.8',
   sidecar,
   ghAuth,
   agentApi,
@@ -1009,7 +1009,7 @@ export function SettingsSheet({
                         diagSidecar?.lastError &&
                           !(
                             diagGh?.ok &&
-                            /Failed to log in to github\.com|gh auth status|连接 GitHub 临时中断/i.test(
+                            /Failed to log in to github\.com|gh auth status|gh auth check failed|本地 gh 令牌/i.test(
                               diagSidecar.lastError
                             )
                           )
@@ -1021,20 +1021,68 @@ export function SettingsSheet({
                       {diagSidecar ? `${diagSidecar.status} (PID ${diagSidecar.pid || '-'})` : '未启动'}
                     </span>
                   </div>
-                  {diagSidecar?.lastError &&
-                    !(
+                  {(() => {
+                    const suppressedAuthErr =
+                      diagSidecar?.lastError &&
                       diagGh?.ok &&
-                      /Failed to log in to github\.com|gh auth status|连接 GitHub 临时中断/i.test(
+                      /Failed to log in to github\.com|gh auth status|gh auth check failed|本地 gh 令牌/i.test(
                         diagSidecar.lastError
-                      )
-                    ) && (
+                      );
+                    const projectErrs = suppressedAuthErr ? [] : diagSidecar?.projectErrors || [];
+                    if (projectErrs.length > 0) {
+                      return (
+                        <div className="gw-diag-error-box space-y-1.5">
+                          {projectErrs.map((item) => (
+                            <div
+                              key={item.projectId}
+                              className={cn(
+                                'break-words whitespace-pre-wrap rounded-md border px-2.5 py-1.5 text-[11px]',
+                                item.transient
+                                  ? 'border-amber-500/30 bg-amber-500/8 text-amber-800 dark:text-amber-300'
+                                  : 'border-red-500/30 bg-red-500/8 text-red-700 dark:text-red-300'
+                              )}
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                                <span>{item.transient ? '网络抖动' : '同步失败'}</span>
+                                <span className="font-mono">{item.repo}</span>
+                                <span>：</span>
+                                <span>{item.summary}</span>
+                              </div>
+                              {item.raw && item.raw !== item.summary && (
+                                <details className="mt-1">
+                                  <summary className="cursor-pointer select-none text-[10.5px] opacity-80 hover:opacity-100">
+                                    查看原始详情
+                                  </summary>
+                                  <div className="mt-1 break-all font-mono text-[10px] opacity-85">
+                                    {item.raw}
+                                  </div>
+                                </details>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    }
+                    if (!diagSidecar?.lastError || suppressedAuthErr) return null;
+                    const transientDiag =
+                      Boolean(diagSidecar.lastErrorTransient) ||
+                      /网络临时中断|连接 GitHub 临时中断|unexpected EOF|\bEOF\b|timeout|timed out|i\/o timeout|TLS handshake|connection reset|connection refused/i.test(
+                        diagSidecar.lastError
+                      );
+                    return (
                       <div
-                        className="truncate rounded-md border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
-                        title={diagSidecar.lastError}
+                        className={cn(
+                          'gw-diag-error-box break-words whitespace-pre-wrap rounded-md border px-2.5 py-1.5 text-[11px]',
+                          transientDiag
+                            ? 'border-amber-500/30 bg-amber-500/8 text-amber-800 dark:text-amber-300'
+                            : 'border-red-500/30 bg-red-500/8 text-red-700 dark:text-red-300'
+                        )}
                       >
-                        最近错误：{diagSidecar.lastError}
+                        {transientDiag ? '最近网络抖动：' : '最近错误：'}
+                        {diagSidecar.lastError}
                       </div>
-                    )}
+                    );
+                  })()}
                 </div>
               </div>
             </TabsContent>

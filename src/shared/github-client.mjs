@@ -72,17 +72,26 @@ export async function ghApiRequest(
   {
     method = 'GET',
     body = undefined,
-    useEtag = method === 'GET',
+    useEtag = undefined,
     force = false,
     runnerFn = null,
     fetchFn = null,
     token = process.env.GITHUB_TOKEN?.trim() || '',
     timeoutMs = 20000,
+    retryOnTransient = undefined,
+    retryDelayMs = 1000,
   } = {}
 ) {
+  const cleanMethod = String(method || 'GET').toUpperCase();
+  const effectiveUseEtag = useEtag !== undefined ? Boolean(useEtag) : cleanMethod === 'GET';
+  const effectiveRetry =
+    retryOnTransient !== undefined
+      ? Boolean(retryOnTransient)
+      : cleanMethod === 'GET' && !runnerFn && !fetchFn;
+  const canRetry = cleanMethod === 'GET' && effectiveRetry;
   const cleanEndpoint = String(endpoint || '').replace(/^\/+/, '');
   const cacheKey = `gh:${cleanEndpoint}`;
-  const cached = useEtag && db && !force ? db.getEtagEntry(cacheKey) : null;
+  const cached = effectiveUseEtag && db && !force ? db.getEtagEntry(cacheKey) : null;
 
   const shouldUseFetch = Boolean(fetchFn || (token && !runnerFn));
   if (shouldUseFetch) {
@@ -100,59 +109,73 @@ export async function ghApiRequest(
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
-    const res = await fn(`https://api.github.com/${cleanEndpoint}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-
-    const respEtag = res.headers?.get?.('etag') || '';
-    const respLink = res.headers?.get?.('link') || '';
-    if (res.status === 304 && cached) {
-      return {
-        status: 304,
-        notModified: true,
-        etag: respEtag || cached.etag,
-        lastPage: 0,
-        data: cached.payload,
-        fromCache: true,
-      };
-    }
-
-    const rawText = await res.text();
-    let parsed = null;
-    if (rawText.trim()) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        parsed = rawText;
+        const res = await fn(`https://api.github.com/${cleanEndpoint}`, {
+          method: cleanMethod,
+          headers,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+
+        const respEtag = res.headers?.get?.('etag') || '';
+        const respLink = res.headers?.get?.('link') || '';
+        if (res.status === 304 && cached) {
+          return {
+            status: 304,
+            notModified: true,
+            etag: respEtag || cached.etag,
+            lastPage: 0,
+            data: cached.payload,
+            fromCache: true,
+          };
+        }
+
+        const rawText = await res.text();
+        let parsed = null;
+        if (rawText.trim()) {
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = rawText;
+          }
+        }
+
+        if (!res.ok) {
+          const msg = parsed?.message || rawText.slice(0, 200) || `HTTP ${res.status}`;
+          const httpErr = new Error(
+            `GitHub API ${cleanMethod} ${cleanEndpoint} failed (${res.status}): ${msg}`
+          );
+          httpErr.noRetry = true;
+          throw httpErr;
+        }
+
+        if (effectiveUseEtag && db && respEtag && parsed !== null) {
+          db.setEtagEntry(cacheKey, respEtag, parsed);
+        }
+
+        return {
+          status: res.status,
+          notModified: false,
+          etag: respEtag,
+          lastPage: extractLastPageFromLink(respLink),
+          data: parsed,
+          fromCache: false,
+        };
+      } catch (err) {
+        if (attempt === 0 && canRetry && !err?.noRetry && isTransientGhNetworkError(err?.message)) {
+          if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+          continue;
+        }
+        throw err;
       }
     }
-
-    if (!res.ok) {
-      const msg = parsed?.message || rawText.slice(0, 200) || `HTTP ${res.status}`;
-      throw new Error(`GitHub API ${method} ${cleanEndpoint} failed (${res.status}): ${msg}`);
-    }
-
-    if (useEtag && db && respEtag && parsed !== null) {
-      db.setEtagEntry(cacheKey, respEtag, parsed);
-    }
-
-    return {
-      status: res.status,
-      notModified: false,
-      etag: respEtag,
-      lastPage: extractLastPageFromLink(respLink),
-      data: parsed,
-      fromCache: false,
-    };
   }
 
   // Default zero-secret path via `gh api -i` (uses execFile, no shell)
   const ghArgs = ['api', '-i'];
-  if (method !== 'GET') {
-    ghArgs.push('-X', method);
+  if (cleanMethod !== 'GET') {
+    ghArgs.push('-X', cleanMethod);
   }
   if (cached?.etag && !force) {
     ghArgs.push('-H', `If-None-Match: ${cached.etag}`);
@@ -172,54 +195,70 @@ export async function ghApiRequest(
         ...opts,
       }));
 
-  try {
-    const res = await execRunner('gh', ghArgs, {
-      input: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const parsed = parseGhHttpOutput(res?.stdout || '');
-    if (parsed.status === 304 && cached) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await execRunner('gh', ghArgs, {
+        input: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const parsed = parseGhHttpOutput(res?.stdout || '');
+      if (parsed.status === 304 && cached) {
+        return {
+          status: 304,
+          notModified: true,
+          etag: parsed.etag || cached.etag,
+          lastPage: 0,
+          data: cached.payload,
+          fromCache: true,
+        };
+      }
+      if (parsed.status >= 400) {
+        const msg = parsed.data?.message || parsed.rawBody?.slice(0, 200) || `HTTP ${parsed.status}`;
+        const httpErr = new Error(`gh api ${cleanEndpoint} failed (${parsed.status}): ${msg}`);
+        httpErr.noRetry = true;
+        throw httpErr;
+      }
+      if (effectiveUseEtag && db && parsed.etag && parsed.data !== null) {
+        db.setEtagEntry(cacheKey, parsed.etag, parsed.data);
+      }
       return {
-        status: 304,
-        notModified: true,
-        etag: parsed.etag || cached.etag,
-        lastPage: 0,
-        data: cached.payload,
-        fromCache: true,
+        status: parsed.status,
+        notModified: false,
+        etag: parsed.etag,
+        lastPage: parsed.lastPage || 0,
+        data: parsed.data,
+        fromCache: false,
       };
+    } catch (err) {
+      if (err?.noRetry) {
+        throw err;
+      }
+      const out = String(err?.stdout || '');
+      const errText = String(err?.stderr || err?.message || '');
+      const retryCheckText = [err?.stderr, err?.message].filter(Boolean).join('\n');
+      const parsedOut = out ? parseGhHttpOutput(out) : null;
+      if (
+        (parsedOut?.status === 304 || /HTTP\s*304/i.test(errText) || /304 Not Modified/i.test(out)) &&
+        cached
+      ) {
+        return {
+          status: 304,
+          notModified: true,
+          etag: parsedOut?.etag || cached.etag,
+          lastPage: 0,
+          data: cached.payload,
+          fromCache: true,
+        };
+      }
+      if (parsedOut && parsedOut.status >= 400) {
+        const msg = parsedOut.data?.message || parsedOut.rawBody?.slice(0, 200) || `HTTP ${parsedOut.status}`;
+        throw new Error(`gh api ${cleanEndpoint} failed (${parsedOut.status}): ${msg}`);
+      }
+      if (attempt === 0 && canRetry && isTransientGhNetworkError(retryCheckText)) {
+        if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+        continue;
+      }
+      throw new Error(`gh api ${cleanEndpoint} failed: ${errText.trim() || err.message}`);
     }
-    if (parsed.status >= 400) {
-      const msg = parsed.data?.message || parsed.rawBody?.slice(0, 200) || `HTTP ${parsed.status}`;
-      throw new Error(`gh api ${cleanEndpoint} failed (${parsed.status}): ${msg}`);
-    }
-    if (useEtag && db && parsed.etag && parsed.data !== null) {
-      db.setEtagEntry(cacheKey, parsed.etag, parsed.data);
-    }
-    return {
-      status: parsed.status,
-      notModified: false,
-      etag: parsed.etag,
-      lastPage: parsed.lastPage || 0,
-      data: parsed.data,
-      fromCache: false,
-    };
-  } catch (err) {
-    const out = String(err?.stdout || '');
-    const errText = String(err?.stderr || err?.message || '');
-    const parsedOut = out ? parseGhHttpOutput(out) : null;
-    if (
-      (parsedOut?.status === 304 || /HTTP\s*304/i.test(errText) || /304 Not Modified/i.test(out)) &&
-      cached
-    ) {
-      return {
-        status: 304,
-        notModified: true,
-        etag: parsedOut?.etag || cached.etag,
-        lastPage: 0,
-        data: cached.payload,
-        fromCache: true,
-      };
-    }
-    throw new Error(`gh api ${cleanEndpoint} failed: ${errText.trim() || err.message}`);
   }
 }
 
@@ -227,6 +266,57 @@ export function isTransientGhNetworkError(text = '') {
   return /unexpected EOF|\bEOF\b|timeout|timed out|i\/o timeout|connection reset|connection refused|TLS handshake|dial tcp|no such host|temporary failure in name resolution|proxyconnect|context deadline exceeded|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up/i.test(
     String(text || '')
   );
+}
+
+export function formatGhApiError(rawText = '') {
+  const normalized = String(rawText || '').replace(/\r/g, '').trim();
+  if (!normalized) {
+    return { transient: false, reason: '', summary: '' };
+  }
+
+  if (isTransientGhNetworkError(normalized)) {
+    const quotedUrlMatch = normalized.match(/"https?:\/\/[^"]+"\s*:\s*([^\n]+)/i);
+    let reason = quotedUrlMatch ? quotedUrlMatch[1].trim() : '';
+    if (!reason) {
+      const failedMatch = normalized.match(/\bfailed:\s*([^\n]+)/i);
+      const afterFailed = failedMatch ? failedMatch[1].trim() : '';
+      if (afterFailed && !/^Get\s+"https?:/i.test(afterFailed)) {
+        reason = afterFailed;
+      }
+    }
+    if (!reason) {
+      const tokenMatch = normalized.match(
+        /(net\/http:\s*TLS handshake timeout|unexpected EOF|\bEOF\b|i\/o timeout|context deadline exceeded|connection reset by peer|connection refused|TLS handshake timeout|timed out|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up)/i
+      );
+      reason = tokenMatch ? tokenMatch[1].trim() : 'network error';
+    }
+    reason = reason.replace(/\s+/g, ' ').trim();
+    if (reason.length > 100) {
+      reason = `${reason.slice(0, 97)}...`;
+    }
+    return {
+      transient: true,
+      reason,
+      summary: `网络临时中断 (${reason})，将自动重试`,
+    };
+  }
+
+  const lines = normalized
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^Command failed:\s*gh\s+api\b/i.test(l));
+  let summary = (lines.join(' | ') || normalized).replace(/\s+/g, ' ').trim();
+  if (summary.length > 200) {
+    summary = summary.replace(/(repos\/[^\s?]+)\?[^\s:)]+/g, (_, base) => `${base}?...`);
+  }
+  if (summary.length > 240) {
+    summary = `${summary.slice(0, 237)}...`;
+  }
+  return {
+    transient: false,
+    reason: summary,
+    summary,
+  };
 }
 
 export function formatGhAuthError(rawText = '', { userLogin = '' } = {}) {
@@ -1477,6 +1567,8 @@ export async function syncProject(
     notModified: openRes.notModified,
     matchedOpenCount: labelMatches.length,
     lastError: '',
+    lastErrorRaw: '',
+    lastErrorTransient: false,
   });
   db.bumpSyncSeq();
 

@@ -45,8 +45,20 @@ export interface ProjectConfig {
     syncedAt?: number;
     openCount?: number;
     lastError?: string;
+    lastErrorRaw?: string;
+    lastErrorTransient?: boolean;
   } | null;
   heartbeatHealth?: HeartbeatHealth;
+}
+
+export interface ProjectSyncError {
+  projectId: string;
+  repo: string;
+  alias?: string;
+  summary: string;
+  raw?: string;
+  transient?: boolean;
+  syncedAt?: number;
 }
 
 export interface GitHubLabel {
@@ -135,6 +147,8 @@ export interface SidecarHealth {
   wakeupEnabled?: boolean;
   lastPollAt: number;
   lastError: string;
+  lastErrorTransient?: boolean;
+  projectErrors?: ProjectSyncError[];
   updatedAt: number;
 }
 

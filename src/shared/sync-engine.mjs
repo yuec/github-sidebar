@@ -1,9 +1,53 @@
 import { dispatchWakeupEvent } from './dispatcher.mjs';
 import {
   checkGhAuth,
+  formatGhApiError,
   maintainProjectHeartbeat,
   syncProject,
 } from './github-client.mjs';
+
+export function getAggregatedSyncError(db, projects = []) {
+  const list = Array.isArray(projects) ? projects : [];
+  const errors = [];
+  for (const proj of list) {
+    if (!proj || proj.enabled === false) continue;
+    const sync = db?.getKv?.(`project_sync:${proj.id}`, null);
+    if (!sync?.lastError) continue;
+    let summary = String(sync.lastError || '').trim();
+    let raw = String(sync.lastErrorRaw || summary).trim();
+    let transient = Boolean(sync.lastErrorTransient);
+    if (typeof sync.lastErrorTransient !== 'boolean' || sync.lastErrorRaw === undefined) {
+      const formatted = formatGhApiError(summary);
+      summary = formatted.summary || summary;
+      transient = formatted.transient;
+    }
+    errors.push({
+      projectId: proj.id,
+      repo: proj.repo,
+      alias: proj.alias || proj.repo,
+      summary,
+      raw,
+      transient,
+      syncedAt: Number(sync.syncedAt || 0),
+    });
+  }
+  if (errors.length === 0) {
+    return { lastError: '', lastErrorTransient: false, errors: [] };
+  }
+  errors.sort((a, b) => {
+    if (Boolean(a.transient) !== Boolean(b.transient)) {
+      return Number(Boolean(a.transient)) - Number(Boolean(b.transient));
+    }
+    return Number(b.syncedAt || 0) - Number(a.syncedAt || 0);
+  });
+  const primary = errors[0];
+  const suffix = errors.length > 1 ? `（另有 ${errors.length - 1} 个仓库异常）` : '';
+  return {
+    lastError: `${primary.repo}: ${primary.summary}${suffix}`,
+    lastErrorTransient: errors.every((e) => Boolean(e.transient)),
+    errors,
+  };
+}
 
 export async function resolveGhAuthCached(
   db,
@@ -381,14 +425,17 @@ export async function syncAllProjects(
       results.push(res);
     } catch (err) {
       const msg = err?.message || String(err);
+      const formatted = formatGhApiError(msg);
       const prevSync = db.getKv(`project_sync:${project.id}`, {});
       db.setKv(`project_sync:${project.id}`, {
         ...prevSync,
         syncedAt: Date.now(),
-        lastError: msg,
+        lastError: formatted.summary || msg,
+        lastErrorRaw: msg,
+        lastErrorTransient: formatted.transient,
       });
       db.bumpSyncSeq();
-      errors.push({ projectId: project.id, repo: project.repo, error: msg });
+      errors.push({ projectId: project.id, repo: project.repo, error: formatted.summary || msg });
     }
   }
 

@@ -21,6 +21,7 @@ import { ensureDemoData, getDemoProjects, injectDemoWakeupEvent } from '../share
 import { dispatchWakeupEvent, scheduleFailedWakeupRetry } from '../shared/dispatcher.mjs';
 import {
   checkGhAuth,
+  formatGhApiError,
   postGitHubComment,
   syncSessionDetail,
 } from '../shared/github-client.mjs';
@@ -31,6 +32,7 @@ import {
   parseAgentApiConversationId,
 } from '../shared/protocol.mjs';
 import {
+  getAggregatedSyncError,
   handleSyncTriggers,
   resolveGhAuthCached,
   syncAllProjects,
@@ -124,7 +126,20 @@ function getEffectiveProjects(db, cfg, activeWorkspaceOverride = undefined) {
     Array.isArray(activeWorkspace?.projectIds) ? activeWorkspace.projectIds : []
   );
   const mapped = rawList.map((p) => {
-    const syncState = db.getKv(`project_sync:${p.id}`, null);
+    const rawSyncState = db.getKv(`project_sync:${p.id}`, null);
+    let syncState = rawSyncState;
+    if (
+      rawSyncState?.lastError &&
+      (typeof rawSyncState.lastErrorTransient !== 'boolean' || rawSyncState.lastErrorRaw === undefined)
+    ) {
+      const formatted = formatGhApiError(rawSyncState.lastError);
+      syncState = {
+        ...rawSyncState,
+        lastErrorRaw: String(rawSyncState.lastErrorRaw || rawSyncState.lastError),
+        lastError: formatted.summary || rawSyncState.lastError,
+        lastErrorTransient: formatted.transient,
+      };
+    }
     const hbState = db.getKv(`heartbeat_state:${p.id}`, null);
     return {
       ...p,
@@ -136,7 +151,7 @@ function getEffectiveProjects(db, cfg, activeWorkspaceOverride = undefined) {
   return mapped.sort((a, b) => Number(b.isCurrentWorkspace) - Number(a.isCurrentWorkspace));
 }
 
-function getSidecarHealth(db) {
+function getSidecarHealth(db, cfg = null) {
   const hb = db.getKv('sidecar_heartbeat', null);
   if (!hb) {
     return {
@@ -145,12 +160,37 @@ function getSidecarHealth(db) {
       mode: 'unknown',
       lastPollAt: 0,
       lastError: '',
+      lastErrorTransient: false,
+      projectErrors: [],
       updatedAt: 0,
     };
   }
   const stale = Date.now() - Number(hb.updatedAt || 0) > 25000;
+  if (hb.status === 'auth_error' || hb.status === 'network_retry') {
+    return {
+      ...hb,
+      lastErrorTransient: hb.status === 'network_retry' || Boolean(hb.lastErrorTransient),
+      projectErrors: [],
+      running: !stale && hb.status !== 'stopped',
+      stale,
+    };
+  }
+  if (Array.isArray(cfg?.projects)) {
+    const enabled = cfg.demoMode ? [] : cfg.projects.filter((p) => p.enabled);
+    const agg = getAggregatedSyncError(db, enabled);
+    return {
+      ...hb,
+      lastError: agg.lastError,
+      lastErrorTransient: agg.lastErrorTransient,
+      projectErrors: agg.errors,
+      running: !stale && hb.status !== 'stopped',
+      stale,
+    };
+  }
   return {
     ...hb,
+    lastErrorTransient: Boolean(hb.lastErrorTransient),
+    projectErrors: Array.isArray(hb.projectErrors) ? hb.projectErrors : [],
     running: !stale && hb.status !== 'stopped',
     stale,
   };
@@ -274,7 +314,7 @@ function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null }
     activeView,
     activeSession,
     timeline,
-    sidecar: getSidecarHealth(db),
+    sidecar: getSidecarHealth(db, cfg),
     ghAuth: db.getKv('gh_auth_cache', null),
     agentApi: getAgentApiResolution(),
     wakeupLogs: db.listWakeupLogs(30),
@@ -1011,7 +1051,7 @@ server.registerTool(
     const ghAuth = args.checkAuthNow
       ? await resolveGhAuthCached(db, { force: true })
       : db.getKv('gh_auth_cache', null) || (await resolveGhAuthCached(db));
-    const sidecar = getSidecarHealth(db);
+    const sidecar = getSidecarHealth(db, cfg);
     const agentApi = getAgentApiResolution();
     const projects = getEffectiveProjects(db, cfg);
     const wakeupLogs = db.listWakeupLogs(20);
@@ -1251,7 +1291,7 @@ server.registerTool(
     }
 
     const currentSeq = db.getSyncSeq();
-    const sidecar = getSidecarHealth(db);
+    const sidecar = getSidecarHealth(db, cfg);
     const paneWakeupOwners = db.getPaneWakeupOwners({ maxAgeMs: PANE_OWNER_TTL_MS });
     const pendingPaneCounts = db.countPendingPaneWakeupsByProject();
     const pendingPaneWakeups =
@@ -2105,6 +2145,7 @@ server.registerTool(
   },
   async (args = {}) => {
     const db = getDb();
+    const cfg = loadConfig();
     const ghAuth = await checkGhAuth({ db });
     db.setKv('gh_auth_cache', { ...ghAuth, checkedAt: Date.now() });
     return {
@@ -2112,7 +2153,7 @@ server.registerTool(
       structuredContent: {
         ghAuth,
         agentApi: getAgentApiResolution(),
-        sidecar: getSidecarHealth(db),
+        sidecar: getSidecarHealth(db, cfg),
         dataDir: getDataDir(),
         configPath: getConfigPath(),
         workflowYaml: getWorkflowYamlTemplate(args),

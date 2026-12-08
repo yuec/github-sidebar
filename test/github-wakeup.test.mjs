@@ -2955,3 +2955,156 @@ test('Strict repo-locked active-pane enforces fail-closed claiming, single-pane 
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('Transient gh api retry, formatted sync errors, fast backoff, live aggregation, and wrapped diagnostics UI', async () => {
+  const tmpData = makeTempDir('gw-sync-retry-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { ghApiRequest, formatGhApiError } = await import('../src/shared/github-client.mjs');
+  const { getAggregatedSyncError } = await import('../src/shared/sync-engine.mjs');
+  const { computeTransientSyncRetryDelayMs } = await import('../src/sidecar/poller-sidecar.mjs');
+  const db = openDatabase();
+
+  try {
+    // 1. formatGhApiError extracts concise tail reason for transient failures and keeps summary ahead of URL
+    const tlsFmt = formatGhApiError(
+      'gh api repos/acme/alpha/issues?state=open&sort=updated&direction=desc&per_page=100 failed: Get "https://api.github.com/repos/acme/alpha/issues?state=open&sort=updated&direction=desc&per_page=100": net/http: TLS handshake timeout'
+    );
+    assert.equal(tlsFmt.transient, true);
+    assert.ok(tlsFmt.reason.includes('TLS handshake timeout'));
+    assert.ok(tlsFmt.summary.includes('网络临时中断'));
+    assert.ok(tlsFmt.summary.includes('TLS handshake timeout'));
+    assert.ok(!tlsFmt.summary.startsWith('gh api'));
+
+    const eofFmt = formatGhApiError(
+      'gh api repos/acme/beta/issues failed: Get "https://api.github.com/repos/acme/beta/issues": EOF'
+    );
+    assert.equal(eofFmt.transient, true);
+    assert.equal(eofFmt.reason, 'EOF');
+
+    const notFoundFmt = formatGhApiError('gh api repos/acme/alpha/issues failed (404): Not Found');
+    assert.equal(notFoundFmt.transient, false);
+
+    // 2. ghApiRequest retries GET once on transient network error, never retries 404 or POST
+    let getRetryCalls = 0;
+    const retriedRes = await ghApiRequest(db, 'repos/acme/alpha/issues', {
+      useEtag: false,
+      retryOnTransient: true,
+      retryDelayMs: 5,
+      runnerFn: async () => {
+        getRetryCalls += 1;
+        if (getRetryCalls === 1) {
+          const e = new Error('Command failed');
+          e.stderr =
+            'Get "https://api.github.com/repos/acme/alpha/issues": net/http: TLS handshake timeout';
+          throw e;
+        }
+        return { stdout: 'HTTP/2.0 200 OK\r\n\r\n[]', stderr: '' };
+      },
+    });
+    assert.equal(retriedRes.status, 200);
+    assert.deepEqual(retriedRes.data, []);
+    assert.equal(getRetryCalls, 2);
+
+    let get404Calls = 0;
+    await assert.rejects(
+      () =>
+        ghApiRequest(db, 'repos/acme/alpha/issues/999', {
+          useEtag: false,
+          retryOnTransient: true,
+          retryDelayMs: 5,
+          runnerFn: async () => {
+            get404Calls += 1;
+            return { stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}', stderr: '' };
+          },
+        }),
+      /404/
+    );
+    assert.equal(get404Calls, 1);
+
+    let postCalls = 0;
+    await assert.rejects(
+      () =>
+        ghApiRequest(db, 'repos/acme/alpha/issues/1/comments', {
+          method: 'POST',
+          body: { body: 'hi' },
+          useEtag: false,
+          retryOnTransient: true,
+          retryDelayMs: 5,
+          runnerFn: async () => {
+            postCalls += 1;
+            const e = new Error('Command failed');
+            e.stderr = 'Post "https://api.github.com/repos/acme/alpha/issues/1/comments": EOF';
+            throw e;
+          },
+        }),
+      /EOF/
+    );
+    assert.equal(postCalls, 1);
+
+    // 3. Fast transient retry backoff schedule
+    assert.equal(computeTransientSyncRetryDelayMs(1, 300_000), 15_000);
+    assert.equal(computeTransientSyncRetryDelayMs(2, 300_000), 30_000);
+    assert.equal(computeTransientSyncRetryDelayMs(3, 300_000), 60_000);
+    assert.equal(computeTransientSyncRetryDelayMs(5, 300_000), 60_000);
+    assert.equal(computeTransientSyncRetryDelayMs(3, 20_000), 20_000);
+
+    // 4. getAggregatedSyncError formats legacy errors, ignores disabled repos, clears when reset, orders non-transient first
+    const projects = [
+      { id: 'proj-alpha', repo: 'acme/alpha', alias: 'alpha', enabled: true },
+      { id: 'proj-beta', repo: 'acme/beta', alias: 'beta', enabled: true },
+      { id: 'proj-disabled', repo: 'acme/disabled', alias: 'disabled', enabled: false },
+    ];
+    db.setKv('project_sync:proj-alpha', {
+      syncedAt: 2000,
+      lastError:
+        'gh api repos/acme/alpha/issues?state=open&sort=updated&direction=desc&per_page=100 failed: Get "https://api.github.com/repos/acme/alpha/issues": net/http: TLS handshake timeout',
+    });
+    db.setKv('project_sync:proj-disabled', {
+      syncedAt: 3000,
+      lastError: 'should be ignored because project disabled',
+    });
+    const aggSingle = getAggregatedSyncError(db, projects);
+    assert.equal(aggSingle.lastErrorTransient, true);
+    assert.equal(aggSingle.errors.length, 1);
+    assert.ok(aggSingle.lastError.startsWith('acme/alpha: 网络临时中断 (net/http: TLS handshake timeout)'));
+
+    db.setKv('project_sync:proj-beta', {
+      syncedAt: 1000,
+      lastError: 'gh api repos/acme/beta/issues failed (403): Resource not accessible by integration',
+      lastErrorRaw:
+        'gh api repos/acme/beta/issues failed (403): Resource not accessible by integration',
+      lastErrorTransient: false,
+    });
+    const aggMixed = getAggregatedSyncError(db, projects);
+    assert.equal(aggMixed.lastErrorTransient, false);
+    assert.equal(aggMixed.errors.length, 2);
+    assert.equal(aggMixed.errors[0].projectId, 'proj-beta');
+    assert.ok(aggMixed.lastError.includes('另有 1 个仓库异常'));
+
+    db.setKv('project_sync:proj-alpha', { syncedAt: 4000, lastError: '' });
+    db.setKv('project_sync:proj-beta', { syncedAt: 4000, lastError: '' });
+    const aggCleared = getAggregatedSyncError(db, projects);
+    assert.equal(aggCleared.lastError, '');
+    assert.equal(aggCleared.errors.length, 0);
+
+    // 5. UI & bundle static assertions
+    const appSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'src', 'ui', 'App.tsx'), 'utf8');
+    const sheetSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'settings-sheet.tsx'),
+      'utf8'
+    );
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+    assert.ok(sheetSrc.includes('gw-diag-error-box'));
+    assert.ok(sheetSrc.includes('break-words'));
+    assert.ok(!sheetSrc.includes('truncate rounded-md border border-amber-500/30'));
+    assert.ok(appSrc.includes('TLS handshake'));
+    assert.ok(appSrc.includes('立即重试'));
+    assert.ok(distHtml.includes('gw-diag-error-box'));
+    assert.ok(!distHtml.includes('\u00b7'));
+  } finally {
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

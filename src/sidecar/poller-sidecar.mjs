@@ -2,12 +2,27 @@ import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../shared/config.mjs';
 import { closeDb, getDb } from '../shared/db.mjs';
 import { ensureDemoData } from '../shared/demo-seed.mjs';
-import { isTransientGhNetworkError } from '../shared/github-client.mjs';
+import { formatGhApiError, isTransientGhNetworkError } from '../shared/github-client.mjs';
 import {
   flushPendingWakeupQueue,
+  getAggregatedSyncError,
   resolveGhAuthCached,
   syncAndDispatchProject,
 } from '../shared/sync-engine.mjs';
+
+export const DEFAULT_TRANSIENT_RETRY_BACKOFF_MS = [15_000, 30_000, 60_000];
+
+export function computeTransientSyncRetryDelayMs(
+  streak,
+  intervalMs,
+  backoffMs = DEFAULT_TRANSIENT_RETRY_BACKOFF_MS
+) {
+  const list =
+    Array.isArray(backoffMs) && backoffMs.length > 0 ? backoffMs : DEFAULT_TRANSIENT_RETRY_BACKOFF_MS;
+  const idx = Math.max(0, Math.min(list.length - 1, Math.max(1, Number(streak) || 1) - 1));
+  const cap = Math.max(1000, Number(intervalMs) || 300_000);
+  return Math.min(cap, Math.max(1000, Number(list[idx]) || 15_000));
+}
 
 function logSidecar(level, msg, extra = '') {
   const line = `[github-wakeup-sidecar ${new Date().toISOString()}] [${level}] ${msg}${extra ? ` ${extra}` : ''}`;
@@ -20,6 +35,7 @@ function sleep(ms) {
 
 export async function runPollerSidecar({
   pollTickDelayMs = 5000,
+  transientRetryBackoffMs = DEFAULT_TRANSIENT_RETRY_BACKOFF_MS,
   clientOpts = {},
   execFn = null,
   notifyFn = null,
@@ -30,24 +46,42 @@ export async function runPollerSidecar({
   let lastPollAt = 0;
   let lastError = '';
   let lastErrorSource = '';
+  let lastErrorTransient = false;
   let currentStatus = 'starting';
   let ghAuth = { ok: false, transient: false, userLogin: '', summary: 'checking...' };
 
-  const lastProjectRunAt = new Map();
+  const nextProjectRunAt = new Map();
+  const projectTransientStreak = new Map();
 
   function writeHeartbeat(status = currentStatus) {
     currentStatus = status;
+    const liveCfg = loadConfig();
+    let hbLastError = '';
+    let hbLastErrorTransient = false;
+    let hbProjectErrors = [];
+    if (lastErrorSource === 'auth') {
+      hbLastError = lastError;
+      hbLastErrorTransient = Boolean(lastErrorTransient || ghAuth?.transient);
+    } else if (!liveCfg.demoMode) {
+      const enabled = (liveCfg.projects || []).filter((p) => p.enabled);
+      const agg = getAggregatedSyncError(db, enabled);
+      hbLastError = agg.lastError;
+      hbLastErrorTransient = agg.lastErrorTransient;
+      hbProjectErrors = agg.errors;
+    }
     db.setKv('sidecar_heartbeat', {
       pid: process.pid,
       status: currentStatus,
-      mode: cfg.demoMode ? 'demo' : 'live',
-      wakeupEnabled: Boolean(cfg.wakeupEnabled),
-      projectCount: cfg.projects.length,
-      enabledProjectCount: cfg.projects.filter((p) => p.enabled).length,
+      mode: liveCfg.demoMode ? 'demo' : 'live',
+      wakeupEnabled: Boolean(liveCfg.wakeupEnabled),
+      projectCount: liveCfg.projects.length,
+      enabledProjectCount: liveCfg.projects.filter((p) => p.enabled).length,
       ghAuthOk: Boolean(ghAuth.ok),
       ghUser: ghAuth.userLogin || '',
       lastPollAt,
-      lastError,
+      lastError: hbLastError,
+      lastErrorTransient: hbLastErrorTransient,
+      projectErrors: hbProjectErrors,
       updatedAt: Date.now(),
     });
   }
@@ -65,6 +99,7 @@ export async function runPollerSidecar({
       }
       lastError = '';
       lastErrorSource = '';
+      lastErrorTransient = false;
       writeHeartbeat('running');
       return;
     }
@@ -81,6 +116,7 @@ export async function runPollerSidecar({
     if (enabledProjects.length === 0) {
       lastError = '';
       lastErrorSource = '';
+      lastErrorTransient = false;
       writeHeartbeat('idle_no_projects');
       return;
     }
@@ -91,9 +127,10 @@ export async function runPollerSidecar({
       const msg = err?.message || String(err);
       lastError = `gh auth check failed: ${msg}`;
       lastErrorSource = 'auth';
+      lastErrorTransient = isTransientGhNetworkError(msg);
       ghAuth = {
         ok: false,
-        transient: isTransientGhNetworkError(msg),
+        transient: lastErrorTransient,
         userLogin: ghAuth.userLogin || '',
         summary: lastError,
       };
@@ -103,6 +140,7 @@ export async function runPollerSidecar({
     if (!ghAuth.ok) {
       lastError = ghAuth.summary || 'gh CLI not authenticated';
       lastErrorSource = 'auth';
+      lastErrorTransient = Boolean(ghAuth.transient);
       writeHeartbeat(ghAuth.transient ? 'network_retry' : 'auth_error');
       return;
     }
@@ -110,6 +148,7 @@ export async function runPollerSidecar({
     if (lastErrorSource === 'auth') {
       lastError = '';
       lastErrorSource = '';
+      lastErrorTransient = false;
     }
 
     const now = Date.now();
@@ -117,12 +156,12 @@ export async function runPollerSidecar({
 
     for (const project of enabledProjects) {
       if (stopped) break;
-      const intervalMs = Math.max(15, Number(project.pollIntervalSec || cfg.defaultPollIntervalSec || 300)) * 1000;
-      const prevAt = lastProjectRunAt.get(project.id) || 0;
-      if (prevAt && now - prevAt < intervalMs) {
+      const intervalMs =
+        Math.max(15, Number(project.pollIntervalSec || cfg.defaultPollIntervalSec || 300)) * 1000;
+      const dueAt = nextProjectRunAt.get(project.id) || 0;
+      if (dueAt && now < dueAt) {
         continue;
       }
-      lastProjectRunAt.set(project.id, now);
       anyPolled = true;
 
       try {
@@ -134,20 +173,47 @@ export async function runPollerSidecar({
           execFn,
           notifyFn,
         });
+        projectTransientStreak.delete(project.id);
+        nextProjectRunAt.set(project.id, Date.now() + intervalMs);
         lastPollAt = Date.now();
         lastError = '';
         lastErrorSource = '';
+        lastErrorTransient = false;
       } catch (err) {
         const msg = err?.message || String(err);
-        lastError = `${project.repo}: ${msg}`;
+        const formatted = formatGhApiError(msg);
+        lastError = `${project.repo}: ${formatted.summary || msg}`;
         lastErrorSource = 'sync';
-        logSidecar('WARN', `sync failed for ${project.repo}`, msg);
+        lastErrorTransient = formatted.transient;
         const prevSync = db.getKv(`project_sync:${project.id}`, {});
         db.setKv(`project_sync:${project.id}`, {
           ...prevSync,
           syncedAt: Date.now(),
-          lastError: msg,
+          lastError: formatted.summary || msg,
+          lastErrorRaw: msg,
+          lastErrorTransient: formatted.transient,
         });
+        db.bumpSyncSeq();
+
+        if (formatted.transient) {
+          const nextStreak = (projectTransientStreak.get(project.id) || 0) + 1;
+          projectTransientStreak.set(project.id, nextStreak);
+          const retryDelay = computeTransientSyncRetryDelayMs(
+            nextStreak,
+            intervalMs,
+            transientRetryBackoffMs
+          );
+          nextProjectRunAt.set(project.id, Date.now() + retryDelay);
+          logSidecar(
+            'WARN',
+            `transient sync error for ${project.repo}, retry #${nextStreak} in ${Math.round(retryDelay / 1000)}s`,
+            msg
+          );
+        } else {
+          projectTransientStreak.delete(project.id);
+          nextProjectRunAt.set(project.id, Date.now() + intervalMs);
+          logSidecar('WARN', `sync failed for ${project.repo}`, msg);
+        }
       }
     }
 

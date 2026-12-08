@@ -68,7 +68,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.7';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.8';
 
 const PANE_ID =
   globalThis.crypto?.randomUUID?.() ||
@@ -988,11 +988,14 @@ export default function WakeupApp() {
       showToast('示例项目不可同步真实 GitHub');
       return;
     }
+    setSyncingAll(true);
     try {
       await callAppTool('app_sync_now', { projectId: proj.id, force: true, paneId: PANE_ID });
       showToast(`已同步 ${proj.repo}`);
     } catch (err) {
       showToast(`同步失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSyncingAll(false);
     }
   };
 
@@ -1205,15 +1208,62 @@ export default function WakeupApp() {
   const hasAuthErr = Boolean(ghAuth && ghAuth.ok === false);
   const isTransientAuthErr = Boolean(hasAuthErr && ghAuth?.transient);
   const isAuthLikeError = (msg?: string) =>
-    /Failed to log in to github\.com|gh auth status|连接 GitHub 临时中断/i.test(String(msg || ''));
-  const effectiveSidecarErr =
-    sidecar?.lastError && !(ghAuth?.ok && isAuthLikeError(sidecar.lastError))
-      ? sidecar.lastError
-      : '';
-  const isTransientSidecarErr = Boolean(
-    effectiveSidecarErr &&
-      /连接 GitHub 临时中断|unexpected EOF|timed out|i\/o timeout/i.test(effectiveSidecarErr)
-  );
+    /Failed to log in to github\.com|gh auth status|gh auth check failed|本地 gh 令牌/i.test(
+      String(msg || '')
+    );
+  const isTransientNetworkText = (msg?: string) =>
+    /网络临时中断|连接 GitHub 临时中断|unexpected EOF|\bEOF\b|timeout|timed out|i\/o timeout|TLS handshake|connection reset|connection refused|dial tcp|no such host|temporary failure in name resolution|proxyconnect|context deadline exceeded|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up/i.test(
+      String(msg || '')
+    );
+  const compactSyncErrorDisplay = (msg?: string) => {
+    const raw = String(msg || '').trim();
+    if (!raw) return '';
+    if (!isTransientNetworkText(raw)) return raw;
+    const prefixMatch = raw.match(/^([^\s:]+:\s*)/);
+    const repoPrefix =
+      prefixMatch && prefixMatch[1].includes('/') && !/^gh\s/i.test(prefixMatch[1])
+        ? prefixMatch[1]
+        : '';
+    const quotedMatch = raw.match(/"https?:\/\/[^"]+"\s*:\s*([^\n]+)/i);
+    const tail = quotedMatch?.[1]?.trim() || '';
+    if (tail) {
+      return `${repoPrefix}网络临时中断 (${tail})，将自动重试`;
+    }
+    return raw;
+  };
+
+  let rawScopedSidecarErr = '';
+  let effectiveSidecarErr = '';
+  let isTransientSidecarErr = false;
+
+  if (!isDemoActive && projects.length > 0) {
+    if (scopedProjects.length === 1) {
+      const singleProj = scopedProjects[0];
+      const pSync = singleProj.syncState;
+      if (pSync?.lastError) {
+        effectiveSidecarErr = `${singleProj.alias || singleProj.repo}: ${compactSyncErrorDisplay(pSync.lastError)}`;
+        rawScopedSidecarErr = pSync.lastErrorRaw || pSync.lastError;
+        isTransientSidecarErr = Boolean(
+          pSync.lastErrorTransient ?? isTransientNetworkText(pSync.lastError)
+        );
+      } else if (sidecar?.lastError && isAuthLikeError(sidecar.lastError) && !ghAuth?.ok) {
+        effectiveSidecarErr = sidecar.lastError;
+        rawScopedSidecarErr = sidecar.lastError;
+        isTransientSidecarErr = Boolean(
+          sidecar.lastErrorTransient ?? isTransientNetworkText(sidecar.lastError)
+        );
+      }
+    } else if (scopedProjects.length > 1) {
+      if (sidecar?.lastError && !(ghAuth?.ok && isAuthLikeError(sidecar.lastError))) {
+        effectiveSidecarErr = compactSyncErrorDisplay(sidecar.lastError);
+        rawScopedSidecarErr = sidecar.lastError;
+        isTransientSidecarErr = Boolean(
+          sidecar.lastErrorTransient ?? isTransientNetworkText(sidecar.lastError)
+        );
+      }
+    }
+  }
+
   const hasDiagErr = Boolean(!isDemoActive && projects.length > 0 && (effectiveSidecarErr || hasAuthErr));
   const diagBannerTransient = hasAuthErr ? isTransientAuthErr : isTransientSidecarErr;
   const serverOutdated =
@@ -1378,25 +1428,45 @@ export default function WakeupApp() {
             <span
               className="truncate"
               title={
-                hasAuthErr ? ghAuth?.summary || '' : effectiveSidecarErr
+                hasAuthErr ? ghAuth?.summary || '' : rawScopedSidecarErr || effectiveSidecarErr
               }
             >
               {hasAuthErr
                 ? isTransientAuthErr
                   ? ghAuth?.summary
                   : `gh CLI 鉴权异常：${ghAuth?.summary}`
-                : `Sidecar 同步告警：${effectiveSidecarErr}`}
+                : isTransientSidecarErr
+                  ? `网络抖动（自动重试中）：${effectiveSidecarErr}`
+                  : `Sidecar 同步告警：${effectiveSidecarErr}`}
             </span>
-            <Button
-              variant="ghost"
-              size="xs"
-              onClick={() => {
-                setSheetTab('general');
-                setSheetOpen(true);
-              }}
-            >
-              查看诊断
-            </Button>
+            <div className="flex shrink-0 items-center gap-1">
+              {!hasAuthErr && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={syncingAll}
+                  onClick={() => {
+                    if (scopedProjects.length === 1) {
+                      void handleSyncProject(scopedProjects[0]);
+                    } else {
+                      void handleSyncAll();
+                    }
+                  }}
+                >
+                  {syncingAll ? '重试中...' : '立即重试'}
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  setSheetTab('general');
+                  setSheetOpen(true);
+                }}
+              >
+                查看诊断
+              </Button>
+            </div>
           </div>
         )}
 
