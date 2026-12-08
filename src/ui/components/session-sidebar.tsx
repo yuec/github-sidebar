@@ -10,6 +10,7 @@ import {
   GitPullRequestClosed,
   GitPullRequestDraft,
   Link2,
+  Loader2,
   Mail,
   MailOpen,
   Pin,
@@ -31,6 +32,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { highlightPlainText } from '@/lib/highlight';
 import { formatShortRelativeTime } from '@/lib/time';
 import type { PaneWakeupOwner, ProjectConfig, SessionItem } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -63,6 +65,7 @@ export interface SessionSidebarProps {
   activeSessionKey: string | null;
   searchQuery: string;
   onSearchChange: (q: string) => void;
+  searching?: boolean;
   repoScope: string;
   onRepoScopeChange: (scope: string) => void;
   paneId?: string;
@@ -107,6 +110,7 @@ export function SessionSidebar({
   activeSessionKey,
   searchQuery,
   onSearchChange,
+  searching = false,
   repoScope,
   onRepoScopeChange,
   paneId = '',
@@ -206,7 +210,11 @@ export function SessionSidebar({
       {/* Controls */}
       <div className="shrink-0 space-y-2 border-b border-sidebar-border p-2.5">
         <div className="relative flex items-center">
-          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-muted-foreground" />
+          {searching ? (
+            <Loader2 className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 animate-spin text-muted-foreground" />
+          ) : (
+            <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-muted-foreground" />
+          )}
           <Input
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
@@ -621,7 +629,9 @@ export function SessionSidebar({
                                   s.unread_count > 0 ? 'font-semibold' : 'font-medium'
                                 )}
                               >
-                                {s.title}
+                                {searchQuery.trim()
+                                  ? highlightPlainText(s.title, searchQuery, `sb-t-${s.session_key}`)
+                                  : s.title}
                               </span>
                               <span className="shrink-0 text-[10.5px] tabular-nums text-muted-foreground">
                                 {formatShortRelativeTime(s.last_event_at)}
@@ -641,7 +651,11 @@ export function SessionSidebar({
                                     {speakerText}
                                   </span>
                                 )}
-                                <span className="truncate text-muted-foreground">{previewText}</span>
+                                <span className="truncate text-muted-foreground">
+                                  {searchQuery.trim()
+                                    ? highlightPlainText(previewText, searchQuery, `sb-p-${s.session_key}`)
+                                    : previewText}
+                                </span>
                               </div>
 
                               <div className="flex shrink-0 items-center gap-1">
@@ -667,6 +681,27 @@ export function SessionSidebar({
                                 )}
                               </div>
                             </div>
+
+                            {Boolean(
+                              searchQuery.trim() &&
+                                s.match_snippet &&
+                                (s.match_source === 'comment' || s.match_source === 'body')
+                            ) && (
+                              <div className="gw-search-snippet mt-0.5 line-clamp-2 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10.5px] leading-snug text-foreground/85">
+                                <span className="mr-1 font-medium text-amber-700 dark:text-amber-300">
+                                  {s.match_source === 'body' ? '[正文]' : '[评论]'}
+                                  {s.match_source === 'comment' && s.match_author
+                                    ? ` ${s.match_author}`
+                                    : ''}
+                                  {(s.match_count || 0) > 1 ? ` (${s.match_count} 处)` : ''}
+                                </span>
+                                {highlightPlainText(
+                                  s.match_snippet || '',
+                                  searchQuery,
+                                  `sb-s-${s.session_key}`
+                                )}
+                              </div>
+                            )}
                           </div>
 
                           {/* Floating Hover Actions */}

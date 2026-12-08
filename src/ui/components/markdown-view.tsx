@@ -4,6 +4,11 @@ import { preprocessGithubHtml, splitDetailsBlocks } from '../markdown.mjs';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Separator } from '@/components/ui/separator';
+import {
+  highlightPlainText,
+  highlightReactTree,
+  matchesAnySearchTerm,
+} from '@/lib/highlight';
 import { cn } from '@/lib/utils';
 
 const BR_TOKEN = '\uE000BR\uE000';
@@ -143,10 +148,12 @@ function CodeBlock({
   lang,
   code,
   onCopy,
+  highlightQuery,
 }: {
   lang: string;
   code: string;
   onCopy?: (text: string, msg?: string) => void;
+  highlightQuery?: string;
 }) {
   const [copied, setCopied] = React.useState(false);
 
@@ -162,7 +169,10 @@ function CodeBlock({
 
   return (
     <div className="group/code relative my-2 overflow-hidden rounded-lg border bg-muted/50">
-      <div className="flex items-center justify-between border-b bg-muted/60 px-3 py-1">
+      <div
+        data-no-highlight="true"
+        className="flex items-center justify-between border-b bg-muted/60 px-3 py-1"
+      >
         <span className="font-mono text-[10px] uppercase tracking-wide text-muted-foreground">
           {lang || 'text'}
         </span>
@@ -176,7 +186,11 @@ function CodeBlock({
         </button>
       </div>
       <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[12px] leading-relaxed text-foreground">
-        <code>{code}</code>
+        <code>
+          {highlightQuery?.trim()
+            ? highlightPlainText(code, highlightQuery, `cb-${lang || 'txt'}`)
+            : code}
+        </code>
       </pre>
     </div>
   );
@@ -186,7 +200,8 @@ function renderMarkdownBlocks(
   rawText: string,
   onOpenLink: (url: string) => void,
   onCopy?: (text: string, msg?: string) => void,
-  blockPrefix = 'blk'
+  blockPrefix = 'blk',
+  highlightQuery?: string
 ): React.ReactNode[] {
   const out: React.ReactNode[] = [];
   const normalizedText = preprocessGithubHtml(rawText);
@@ -204,7 +219,13 @@ function renderMarkdownBlocks(
       const codeBody =
         firstNewline >= 0 ? innerRaw.slice(firstNewline + 1).replace(/\n$/, '') : innerRaw;
       out.push(
-        <CodeBlock key={`${blockPrefix}-code-${segIdx}`} lang={lang} code={codeBody} onCopy={onCopy} />
+        <CodeBlock
+          key={`${blockPrefix}-code-${segIdx}`}
+          lang={lang}
+          code={codeBody}
+          onCopy={onCopy}
+          highlightQuery={highlightQuery}
+        />
       );
       continue;
     }
@@ -400,7 +421,9 @@ function renderMarkdownBlocks(
     }
   }
 
-  return out;
+  return highlightQuery?.trim()
+    ? (highlightReactTree(out, highlightQuery, `${blockPrefix}-hl`) as React.ReactNode[])
+    : out;
 }
 
 function DetailsCollapsible({
@@ -410,6 +433,7 @@ function DetailsCollapsible({
   onOpenLink,
   onCopy,
   depth,
+  highlightQuery,
 }: {
   summary: string;
   body: string;
@@ -417,13 +441,18 @@ function DetailsCollapsible({
   onOpenLink: (url: string) => void;
   onCopy?: (text: string, msg?: string) => void;
   depth: number;
+  highlightQuery?: string;
 }) {
   const [open, setOpen] = React.useState(Boolean(defaultOpen));
+  const forceOpen = Boolean(highlightQuery?.trim() && matchesAnySearchTerm(body, highlightQuery));
+  const effectiveOpen = open || forceOpen;
 
   return (
     <Collapsible
-      open={open}
-      onOpenChange={setOpen}
+      open={effectiveOpen}
+      onOpenChange={(next) => {
+        if (!forceOpen) setOpen(next);
+      }}
       className="my-2 overflow-hidden rounded-lg border bg-muted/40"
     >
       <CollapsibleTrigger asChild>
@@ -434,15 +463,17 @@ function DetailsCollapsible({
           <ChevronRight
             className={cn(
               'h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform',
-              open && 'rotate-90'
+              effectiveOpen && 'rotate-90'
             )}
           />
-          <span className="min-w-0 flex-1">{renderInline(summary, onOpenLink, `sum-${depth}`)}</span>
+          <span className="min-w-0 flex-1">
+            {highlightReactTree(renderInline(summary, onOpenLink, `sum-${depth}`), highlightQuery, `sum-hl-${depth}`)}
+          </span>
         </button>
       </CollapsibleTrigger>
       <CollapsibleContent className="border-t bg-background px-3 py-2">
         {body ? (
-          renderMarkdownTree(body, onOpenLink, onCopy, depth + 1, `det-${depth}`)
+          renderMarkdownTree(body, onOpenLink, onCopy, depth + 1, `det-${depth}`, highlightQuery)
         ) : (
           <span className="text-xs text-muted-foreground">(无更多详情)</span>
         )}
@@ -464,17 +495,24 @@ function renderMarkdownTree(
   onOpenLink: (url: string) => void,
   onCopy?: (text: string, msg?: string) => void,
   depth = 0,
-  keyPrefix = 'root'
+  keyPrefix = 'root',
+  highlightQuery?: string
 ): React.ReactNode {
   if (depth >= 3) {
-    return renderMarkdownBlocks(text, onOpenLink, onCopy, keyPrefix);
+    return renderMarkdownBlocks(text, onOpenLink, onCopy, keyPrefix, highlightQuery);
   }
   const segments = splitDetailsBlocks(text) as DetailsSegment[];
   return segments.map((seg, idx) => {
     if (seg.type === 'markdown') {
       return (
         <React.Fragment key={`${keyPrefix}-md-${idx}`}>
-          {renderMarkdownBlocks(seg.text || '', onOpenLink, onCopy, `${keyPrefix}-b-${idx}`)}
+          {renderMarkdownBlocks(
+            seg.text || '',
+            onOpenLink,
+            onCopy,
+            `${keyPrefix}-b-${idx}`,
+            highlightQuery
+          )}
         </React.Fragment>
       );
     }
@@ -487,6 +525,7 @@ function renderMarkdownTree(
         onOpenLink={onOpenLink}
         onCopy={onCopy}
         depth={depth}
+        highlightQuery={highlightQuery}
       />
     );
   });
@@ -498,6 +537,7 @@ export interface MarkdownViewProps {
   collapsible?: boolean;
   maxFoldChars?: number;
   maxFoldLines?: number;
+  highlightQuery?: string;
   onOpenLink: (url: string) => void;
   onCopy?: (text: string, msg?: string) => void;
   className?: string;
@@ -509,6 +549,7 @@ export function MarkdownView({
   collapsible = false,
   maxFoldChars = 620,
   maxFoldLines = 15,
+  highlightQuery,
   onOpenLink,
   onCopy,
   className,
@@ -527,19 +568,23 @@ export function MarkdownView({
   const hasHiddenComments = collapseHtmlComments && /<!--[\s\S]*?-->/.test(String(text || ''));
   const lineCount = visibleText ? visibleText.split(/\r?\n/).length : 0;
   const shouldFold = collapsible && (visibleText.length > maxFoldChars || lineCount > maxFoldLines);
+  const hasHighlightMatch = Boolean(
+    highlightQuery?.trim() && matchesAnySearchTerm(visibleText, highlightQuery)
+  );
+  const effectiveFolded = folded && !hasHighlightMatch;
 
   return (
     <div className={cn('text-[13.5px] leading-[1.65] break-words text-foreground', className)}>
-      <div className={cn(shouldFold && folded && 'md-fade-mask')}>
+      <div className={cn(shouldFold && effectiveFolded && 'md-fade-mask')}>
         {visibleText ? (
-          renderMarkdownTree(visibleText, onOpenLink, onCopy)
+          renderMarkdownTree(visibleText, onOpenLink, onCopy, 0, 'root', highlightQuery)
         ) : (
           <span className="text-xs text-muted-foreground">
             {hasHiddenComments ? '(仅含隐藏标记或模板注释)' : '(正文为空)'}
           </span>
         )}
       </div>
-      {shouldFold && (
+      {shouldFold && !hasHighlightMatch && (
         <div className="mt-1.5">
           <Button
             variant="ghost"

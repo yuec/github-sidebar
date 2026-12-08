@@ -18,6 +18,7 @@ import { parseMessageIdentity } from '../message-parser.mjs';
 type ParsedMessageIdentity = ReturnType<typeof parseMessageIdentity>;
 
 import { MarkdownView } from '@/components/markdown-view';
+import { highlightPlainText } from '@/lib/highlight';
 import {
   Attachment,
   AttachmentAction,
@@ -151,6 +152,9 @@ export function OpeningContextCard({
   session,
   openParsed,
   collapseHtmlComments,
+  highlightQuery,
+  searchMatched = false,
+  searchActive = false,
   onOpenLink,
   onQuote,
   onCopy,
@@ -158,12 +162,21 @@ export function OpeningContextCard({
   session: SessionItem;
   openParsed: ParsedMessageIdentity;
   collapseHtmlComments: boolean;
+  highlightQuery?: string;
+  searchMatched?: boolean;
+  searchActive?: boolean;
   onOpenLink: (url: string) => void;
   onQuote: (author: string, body: string) => void;
   onCopy: (text: string, msg?: string) => void | Promise<boolean>;
 }) {
   return (
-    <Message align="start">
+    <Message
+      align="start"
+      className={cn(
+        searchActive && '-m-1.5 rounded-xl bg-amber-500/5 p-1.5 ring-2 ring-amber-500/80',
+        !searchActive && searchMatched && '-m-1.5 rounded-xl p-1.5 ring-1 ring-amber-400/55'
+      )}
+    >
       <MessageContent className="gap-1.5">
         <MessageHeader className="justify-between gap-2 px-0">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -198,6 +211,7 @@ export function OpeningContextCard({
               collapsible
               maxFoldChars={700}
               maxFoldLines={16}
+              highlightQuery={highlightQuery}
               onOpenLink={onOpenLink}
               onCopy={onCopy}
             />
@@ -223,6 +237,9 @@ export function ChatMessageRow({
   grouped,
   dimmed,
   collapseHtmlComments,
+  highlightQuery,
+  searchMatched = false,
+  searchActive = false,
   onOpenLink,
   onQuote,
   onCopy,
@@ -232,6 +249,9 @@ export function ChatMessageRow({
   grouped: boolean;
   dimmed: boolean;
   collapseHtmlComments: boolean;
+  highlightQuery?: string;
+  searchMatched?: boolean;
+  searchActive?: boolean;
   onOpenLink: (url: string) => void;
   onQuote: (author: string, body: string) => void;
   onCopy: (text: string, msg?: string) => void | Promise<boolean>;
@@ -306,6 +326,7 @@ export function ChatMessageRow({
       collapsible
       maxFoldChars={900}
       maxFoldLines={22}
+      highlightQuery={highlightQuery}
       onOpenLink={onOpenLink}
       onCopy={onCopy}
     />
@@ -341,7 +362,12 @@ export function ChatMessageRow({
     return (
       <Message
         align="end"
-        className={cn('transition-opacity', dimmed && 'opacity-25')}
+        className={cn(
+          'transition-opacity',
+          dimmed && 'opacity-25',
+          searchActive && '-m-1.5 rounded-xl bg-amber-500/5 p-1.5 ring-2 ring-amber-500/80',
+          !searchActive && searchMatched && '-m-1.5 rounded-xl p-1.5 ring-1 ring-amber-400/55'
+        )}
       >
         <MessageContent className="gap-1">
           {!grouped && <MessageHeader className="justify-end gap-1.5 px-0">{metaLine}</MessageHeader>}
@@ -362,7 +388,12 @@ export function ChatMessageRow({
   return (
     <Message
       align="start"
-      className={cn('gap-2.5 transition-opacity', dimmed && 'opacity-25')}
+      className={cn(
+        'gap-2.5 transition-opacity',
+        dimmed && 'opacity-25',
+        searchActive && '-m-1.5 rounded-xl bg-amber-500/5 p-1.5 ring-2 ring-amber-500/80',
+        !searchActive && searchMatched && '-m-1.5 rounded-xl p-1.5 ring-1 ring-amber-400/55'
+      )}
     >
       {grouped ? (
         <span className="w-7 shrink-0" aria-hidden="true" />
@@ -423,6 +454,9 @@ export function ToolTraceRow({
   isOpen,
   onToggleOpen,
   collapseHtmlComments,
+  highlightQuery,
+  searchMatched = false,
+  searchActive = false,
   onOpenLink,
   onQuote,
   onCopy,
@@ -442,6 +476,9 @@ export function ToolTraceRow({
   isOpen: boolean;
   onToggleOpen: (open: boolean) => void;
   collapseHtmlComments: boolean;
+  highlightQuery?: string;
+  searchMatched?: boolean;
+  searchActive?: boolean;
   onOpenLink: (url: string) => void;
   onQuote?: () => void;
   onCopy: (text: string, msg?: string) => void | Promise<boolean>;
@@ -457,7 +494,16 @@ export function ToolTraceRow({
 
   return (
     <TraceCollapsible open={isOpen} onOpenChange={onToggleOpen}>
-      <TraceCollapsibleTrigger className="w-full justify-between rounded-lg border border-transparent bg-muted/35 px-2.5 py-1.5 text-[12px] hover:border-border/70 hover:bg-muted/65">
+      <TraceCollapsibleTrigger
+        className={cn(
+          'w-full justify-between rounded-lg border px-2.5 py-1.5 text-[12px]',
+          searchActive
+            ? 'border-amber-500/80 bg-amber-500/10 ring-1 ring-amber-500/60'
+            : searchMatched
+              ? 'border-amber-400/60 bg-amber-500/5'
+              : 'border-transparent bg-muted/35 hover:border-border/70 hover:bg-muted/65'
+        )}
+      >
         <TraceLine
           status={severity === 'err' ? 'error' : undefined}
           className="w-full min-w-0 flex-1 gap-1.5 text-[12px]"
@@ -470,11 +516,15 @@ export function ToolTraceRow({
           >
             <IconComp />
           </TraceIcon>
-          <span className="shrink-0 font-semibold text-foreground/85">{name}</span>
+          <span className="shrink-0 font-semibold text-foreground/85">
+            {highlightQuery?.trim() ? highlightPlainText(name, highlightQuery, 'tr-name') : name}
+          </span>
           {recipient && (
             <span className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded border bg-background px-1 text-[10.5px] font-medium text-muted-foreground">
               <ArrowRight className="h-2.5 w-2.5" />
-              {recipient}
+              {highlightQuery?.trim()
+                ? highlightPlainText(recipient, highlightQuery, 'tr-rec')
+                : recipient}
             </span>
           )}
           {intent && (
@@ -488,7 +538,9 @@ export function ToolTraceRow({
             </span>
           )}
           <TraceTitle className="min-w-0 flex-1 text-[11.5px] text-muted-foreground">
-            {summary || '(无摘要)'}
+            {highlightQuery?.trim()
+              ? highlightPlainText(summary || '(无摘要)', highlightQuery, 'tr-sum')
+              : summary || '(无摘要)'}
           </TraceTitle>
           {pillCode && (
             <code className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
@@ -506,6 +558,7 @@ export function ToolTraceRow({
             text={bodyText}
             collapseHtmlComments={collapseHtmlComments}
             collapsible={false}
+            highlightQuery={highlightQuery}
             onOpenLink={onOpenLink}
             onCopy={onCopy}
           />

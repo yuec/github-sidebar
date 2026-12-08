@@ -14,6 +14,62 @@ function parseJsonSafe(str, fallback = null) {
   }
 }
 
+export function tokenizeSearchTerms(query) {
+  const raw = String(query || '').trim().toLowerCase();
+  if (!raw) return [];
+  const seen = new Set();
+  const terms = [];
+  for (const part of raw.split(/\s+/)) {
+    if (!part || seen.has(part)) continue;
+    seen.add(part);
+    terms.push(part);
+    if (terms.length >= 8) break;
+  }
+  return terms;
+}
+
+export function escapeSqlLike(str) {
+  return String(str || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/%/g, '\\%')
+    .replace(/_/g, '\\_');
+}
+
+export function buildSearchSnippet(text, terms, maxLen = 110) {
+  const plain = String(text || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain) return '';
+  if (plain.length <= maxLen) return plain;
+
+  const lower = plain.toLowerCase();
+  const termList = Array.isArray(terms) ? terms : tokenizeSearchTerms(terms);
+  let earliest = -1;
+  for (const t of termList) {
+    if (!t) continue;
+    const idx = lower.indexOf(t);
+    if (idx >= 0 && (earliest < 0 || idx < earliest)) {
+      earliest = idx;
+    }
+  }
+
+  if (earliest < 0) {
+    return `${plain.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+  }
+
+  const lead = Math.floor(maxLen * 0.35);
+  let start = Math.max(0, earliest - lead);
+  const end = Math.min(plain.length, start + maxLen);
+  if (end === plain.length) {
+    start = Math.max(0, end - maxLen);
+  }
+  const core = plain.slice(start, end).trim();
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < plain.length ? '…' : '';
+  return `${prefix}${core}${suffix}`;
+}
+
 export function openDatabase(dbPath = getDbPath()) {
   const db = new DatabaseSync(dbPath);
   db.exec(`
@@ -461,22 +517,28 @@ function wrapDb(db) {
         break;
     }
 
-    const q = String(query || '').trim().toLowerCase();
-    if (q) {
-      const numCandidate = q.startsWith('#') ? q.slice(1) : q;
-      const like = `%${q}%`;
+    const terms = tokenizeSearchTerms(query);
+    for (const term of terms) {
+      const numCandidate = term.startsWith('#') ? term.slice(1) : term;
+      const like = `%${escapeSqlLike(term)}%`;
       clauses.push(`(
-        LOWER(s.title) LIKE ?
-        OR LOWER(s.repo) LIKE ?
-        OR LOWER(s.labels_json) LIKE ?
-        OR LOWER(s.last_preview) LIKE ?
+        LOWER(s.title) LIKE ? ESCAPE '\\'
+        OR LOWER(COALESCE(s.body, '')) LIKE ? ESCAPE '\\'
+        OR LOWER(s.repo) LIKE ? ESCAPE '\\'
+        OR LOWER(COALESCE(s.author_login, '')) LIKE ? ESCAPE '\\'
+        OR LOWER(s.labels_json) LIKE ? ESCAPE '\\'
+        OR LOWER(COALESCE(s.last_preview, '')) LIKE ? ESCAPE '\\'
         OR CAST(s.number AS TEXT) = ?
         OR EXISTS (
           SELECT 1 FROM timeline_events t
-          WHERE t.session_key = s.session_key AND LOWER(t.body) LIKE ?
+          WHERE t.session_key = s.session_key
+            AND (
+              LOWER(COALESCE(t.body, '')) LIKE ? ESCAPE '\\'
+              OR LOWER(COALESCE(t.author_login, '')) LIKE ? ESCAPE '\\'
+            )
         )
       )`);
-      params.push(like, like, like, like, numCandidate, like);
+      params.push(like, like, like, like, like, like, numCandidate, like, like);
     }
 
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -495,6 +557,94 @@ function wrapDb(db) {
       .all(...params, lim);
 
     return rows.map(mapSessionRow);
+  }
+
+  function searchSessionsWithSnippets({
+    projectId = null,
+    filter = 'all',
+    query = '',
+    limit = 200,
+  } = {}) {
+    const base = listSessions({ projectId, filter, query, limit });
+    const terms = tokenizeSearchTerms(query);
+    if (terms.length === 0 || base.length === 0) return base;
+
+    const stmtTimeline = db.prepare(`
+      SELECT event_uid, author_login, body, created_at_ms
+      FROM timeline_events
+      WHERE session_key = ?
+      ORDER BY created_at_ms DESC, id DESC
+    `);
+
+    return base.map((s) => {
+      const titleLower = String(s.title || '').toLowerCase();
+      const bodyRaw = String(s.body || '');
+      const bodyHay = `${bodyRaw} ${s.author_login || ''}`.toLowerCase();
+      const bodyMatchesAll = terms.every((t) => bodyHay.includes(t));
+      const bodyMatchesAny = terms.some((t) => bodyHay.includes(t));
+      const titleMatchesAll = terms.every((t) => titleLower.includes(t));
+
+      const events = stmtTimeline.all(s.session_key);
+      const allTermComments = [];
+      const anyTermComments = [];
+      for (const ev of events) {
+        const hay = `${ev.body || ''} ${ev.author_login || ''}`.toLowerCase();
+        if (terms.every((t) => hay.includes(t))) {
+          allTermComments.push(ev);
+        } else if (terms.some((t) => hay.includes(t))) {
+          anyTermComments.push(ev);
+        }
+      }
+
+      let match_source = 'meta';
+      let match_snippet = '';
+      let match_author = '';
+      let match_event_uid = '';
+      let match_count = 0;
+
+      if (allTermComments.length > 0) {
+        const picked = allTermComments[0];
+        match_source = 'comment';
+        match_snippet = buildSearchSnippet(picked.body || '', terms);
+        match_author = picked.author_login || '';
+        match_event_uid = picked.event_uid || '';
+        match_count = (bodyMatchesAll ? 1 : 0) + allTermComments.length;
+      } else if (bodyMatchesAll) {
+        match_source = 'body';
+        match_snippet = buildSearchSnippet(bodyRaw, terms);
+        match_author = s.author_login || '';
+        match_event_uid = '';
+        match_count = 1;
+      } else if (anyTermComments.length > 0 && !titleMatchesAll) {
+        const picked = anyTermComments[0];
+        match_source = 'comment';
+        match_snippet = buildSearchSnippet(picked.body || '', terms);
+        match_author = picked.author_login || '';
+        match_event_uid = picked.event_uid || '';
+        match_count = (bodyMatchesAny ? 1 : 0) + anyTermComments.length;
+      } else if (titleMatchesAll) {
+        match_source = 'title';
+        match_snippet = '';
+        match_author = '';
+        match_event_uid = '';
+        match_count = (bodyMatchesAny ? 1 : 0) + anyTermComments.length;
+      } else if (bodyMatchesAny) {
+        match_source = 'body';
+        match_snippet = buildSearchSnippet(bodyRaw, terms);
+        match_author = s.author_login || '';
+        match_event_uid = '';
+        match_count = 1;
+      }
+
+      return {
+        ...s,
+        match_source,
+        match_snippet,
+        match_author,
+        match_event_uid,
+        match_count,
+      };
+    });
   }
 
   function updateSessionFlags(sessionKey, patch = {}) {
@@ -1738,6 +1888,7 @@ function wrapDb(db) {
     getSession,
     findSessionByRepoNumber,
     listSessions,
+    searchSessionsWithSnippets,
     updateSessionFlags,
     incrementSessionUnread,
     markAllSessionsRead,

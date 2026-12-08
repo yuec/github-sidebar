@@ -1751,7 +1751,7 @@ server.registerTool(
     if (cfg.demoMode && !cfg.demoCleared && cfg.projects.length === 0) {
       ensureDemoData(db);
     }
-    const sessions = db.listSessions({
+    const sessions = db.searchSessionsWithSnippets({
       projectId: args.projectId || null,
       filter: args.filter || 'all',
       query: args.query || '',
@@ -1760,7 +1760,18 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: `found:${sessions.length}` }],
       structuredContent: {
-        sessions: sessions.map(compactSessionListItem),
+        sessions: sessions.map((s) => ({
+          ...compactSessionListItem(s),
+          ...(s.match_source
+            ? {
+                match_source: s.match_source,
+                match_snippet: s.match_snippet || '',
+                match_author: s.match_author || '',
+                match_event_uid: s.match_event_uid || '',
+                match_count: Number(s.match_count || 0),
+              }
+            : {}),
+        })),
       },
     };
   }

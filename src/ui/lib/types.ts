@@ -95,6 +95,11 @@ export interface SessionItem {
   source?: 'demo' | 'github' | string;
   bound_conversation_id?: string;
   bound_route_mode?: string;
+  match_source?: 'comment' | 'body' | 'title' | 'meta' | string;
+  match_snippet?: string;
+  match_author?: string;
+  match_event_uid?: string;
+  match_count?: number;
 }
 
 export interface WakeMarker {

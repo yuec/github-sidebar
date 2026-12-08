@@ -47,6 +47,7 @@ import {
 } from '@/components/ui/message-scroller';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Trace } from '@/components/ui/trace';
+import { matchesSearchTerms, tokenizeSearchTerms } from '@/lib/highlight';
 import { formatRelativeTime } from '@/lib/time';
 import type {
   AgentApiInfo,
@@ -69,7 +70,22 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.10';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.11';
+
+function compareSemver(a: string, b: string): number {
+  const pa = String(a || '')
+    .split('.')
+    .map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '')
+    .split('.')
+    .map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
 
 const PANE_ID =
   globalThis.crypto?.randomUUID?.() ||
@@ -124,6 +140,8 @@ export default function WakeupApp() {
   // Filter & navigation state
   const [searchQuery, setSearchQuery] = React.useState('');
   const [searchResults, setSearchResults] = React.useState<SessionItem[] | null>(null);
+  const [searchingSidebar, setSearchingSidebar] = React.useState(false);
+  const searchReqSeqRef = React.useRef(0);
   const [repoScope, setRepoScope] = React.useState<string>('auto');
   const [filterChip, setFilterChip] = React.useState<'all' | 'pending' | 'unread'>('all');
   const [typeFilter, setTypeFilter] = React.useState<'all' | 'pr' | 'issue' | 'closed'>('all');
@@ -137,6 +155,17 @@ export default function WakeupApp() {
   const [collapseBots, setCollapseBots] = React.useState(true);
   const [expandedBotIds, setExpandedBotIds] = React.useState<Record<string, boolean>>({});
   const [speakerFilter, setSpeakerFilter] = React.useState('');
+  const [threadSearchOpen, setThreadSearchOpen] = React.useState(false);
+  const [threadSearchQuery, setThreadSearchQuery] = React.useState('');
+  const [threadSearchIndex, setThreadSearchIndex] = React.useState(0);
+  const [threadSearchFilterOnly, setThreadSearchFilterOnly] = React.useState(false);
+  const threadSearchInputRef = React.useRef<HTMLInputElement | null>(null);
+  const pendingJumpRef = React.useRef<{
+    sessionKey: string;
+    query: string;
+    eventUid: string;
+    targetOpen: boolean;
+  } | null>(null);
   const [syncingAll, setSyncingAll] = React.useState(false);
   const [markingAllRead, setMarkingAllRead] = React.useState(false);
   const [bootPhase, setBootPhase] = React.useState<'connecting' | 'loading' | 'ready' | 'error'>(
@@ -498,30 +527,6 @@ export default function WakeupApp() {
     }
   }, [callAppTool, showToast]);
 
-  // Debounced server-side timeline search
-  React.useEffect(() => {
-    const q = searchQuery.trim();
-    if (!q) {
-      setSearchResults(null);
-      return;
-    }
-    const timer = setTimeout(async () => {
-      try {
-        const res = await callAppTool(
-          'app_search_sessions',
-          { query: q, filter: 'all', limit: 200 },
-          { applyPayload: false }
-        );
-        if (Array.isArray(res?.sessions)) {
-          setSearchResults(res.sessions);
-        }
-      } catch {
-        // fallback to client filter
-      }
-    }, 220);
-    return () => clearTimeout(timer);
-  }, [callAppTool, searchQuery]);
-
   // Derived collections
   const isDemoActive = Boolean(
     config?.demoMode &&
@@ -590,6 +595,50 @@ export default function WakeupApp() {
     () => new Set(scopedProjects.map((p) => p.id)),
     [scopedProjects]
   );
+
+  const searchProjectId =
+    repoScope !== 'all' && scopedProjects.length === 1 ? scopedProjects[0].id : undefined;
+
+  // Debounced server-side timeline search
+  React.useEffect(() => {
+    const q = searchQuery.trim();
+    const reqSeq = ++searchReqSeqRef.current;
+    if (!q) {
+      setSearchResults(null);
+      setSearchingSidebar(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingSidebar(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await callAppTool(
+          'app_search_sessions',
+          {
+            query: q,
+            filter: 'all',
+            ...(searchProjectId ? { projectId: searchProjectId } : {}),
+            limit: 200,
+          },
+          { applyPayload: false }
+        );
+        if (cancelled || reqSeq !== searchReqSeqRef.current) return;
+        if (Array.isArray(res?.sessions)) {
+          setSearchResults(res.sessions);
+        }
+      } catch {
+        // fallback to client filter
+      } finally {
+        if (!cancelled && reqSeq === searchReqSeqRef.current) {
+          setSearchingSidebar(false);
+        }
+      }
+    }, 220);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [callAppTool, searchProjectId, searchQuery]);
 
   const effectiveLockedProjectId = React.useMemo(() => {
     if (!isConversationPane || isDemoActive) return '';
@@ -768,19 +817,30 @@ export default function WakeupApp() {
     const q = searchQuery.trim();
     if (q && Array.isArray(searchResults)) return searchResults;
     if (!q) return sessions;
-    const lower = q.toLowerCase();
-    const numQ = lower.startsWith('#') ? lower.slice(1) : lower;
+    const terms = tokenizeSearchTerms(q);
+    if (terms.length === 0) return sessions;
     return sessions.filter((s) => {
-      if (numQ && String(s.number) === numQ) return true;
-      const labels = (s.labels || []).map((l) => l.name).join(' ').toLowerCase();
-      return (
-        String(s.title || '').toLowerCase().includes(lower) ||
-        String(s.repo || '').toLowerCase().includes(lower) ||
-        String(s.last_preview || '').toLowerCase().includes(lower) ||
-        labels.includes(lower)
-      );
+      const labels = (s.labels || []).map((l) => l.name).join(' ');
+      const hay = [
+        s.title || '',
+        s.body || '',
+        s.repo || '',
+        s.author_login || '',
+        s.last_preview || '',
+        labels,
+        `#${s.number}`,
+        String(s.number),
+      ]
+        .join('\n')
+        .toLowerCase();
+      return terms.every((t) => hay.includes(t));
     });
   }, [searchQuery, searchResults, sessions]);
+
+  const searchQueryRef = React.useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+  const allSourceSessionsRef = React.useRef(allSourceSessions);
+  allSourceSessionsRef.current = allSourceSessions;
 
   const filteredSessions = React.useMemo(() => {
     return allSourceSessions.filter((s) => {
@@ -862,9 +922,169 @@ export default function WakeupApp() {
     return { openParsed, items, botCount, participants };
   }, [activeProject?.agentId, visibleActiveSession, timeline]);
 
+  const collapseCommentsRef = React.useRef(config?.collapseBotNoise !== false);
+  collapseCommentsRef.current = config?.collapseBotNoise !== false;
+  const activeThreadQuery = threadSearchOpen ? threadSearchQuery.trim() : '';
+
+  const threadMatches = React.useMemo(() => {
+    if (!visibleActiveSession || !parsedThread.openParsed || !activeThreadQuery) {
+      return [] as Array<{ id: string; eventUid: string }>;
+    }
+    const terms = tokenizeSearchTerms(activeThreadQuery);
+    if (terms.length === 0) return [] as Array<{ id: string; eventUid: string }>;
+
+    const hits: Array<{ id: string; eventUid: string }> = [];
+    const openBody = collapseCommentsRef.current
+      ? parsedThread.openParsed.cleanBody
+      : visibleActiveSession.body || '';
+    const openHay = [
+      visibleActiveSession.title || '',
+      visibleActiveSession.author_login || '',
+      parsedThread.openParsed.displayName || '',
+      openBody,
+    ].join('\n');
+    if (matchesSearchTerms(openHay, terms)) {
+      hits.push({ id: `open-${visibleActiveSession.session_key}`, eventUid: '' });
+    }
+
+    for (const item of parsedThread.items) {
+      const body =
+        collapseCommentsRef.current && item.parsed ? item.parsed.cleanBody : item.ev.body || '';
+      const hay = [
+        item.ev.author_login || '',
+        item.parsed?.displayName || '',
+        item.parsed?.recipient || '',
+        item.parsed?.summary || '',
+        body,
+        item.ev.event_uid || '',
+      ].join('\n');
+      if (matchesSearchTerms(hay, terms)) {
+        hits.push({ id: item.evKey, eventUid: String(item.ev.event_uid || '') });
+      }
+    }
+    return hits;
+  }, [activeThreadQuery, config?.collapseBotNoise, parsedThread, visibleActiveSession]);
+
+  const matchedIdSet = React.useMemo(
+    () => new Set(threadMatches.map((m) => m.id)),
+    [threadMatches]
+  );
+
+  const openAndFocusThreadSearch = React.useCallback((initialQuery?: string) => {
+    setThreadSearchOpen(true);
+    if (typeof initialQuery === 'string') {
+      setThreadSearchQuery(initialQuery);
+      setThreadSearchIndex(0);
+    }
+    requestAnimationFrame(() => {
+      threadSearchInputRef.current?.focus();
+      threadSearchInputRef.current?.select();
+    });
+  }, []);
+
+  const handleCloseThreadSearch = React.useCallback(() => {
+    pendingJumpRef.current = null;
+    setThreadSearchOpen(false);
+    setThreadSearchQuery('');
+    setThreadSearchIndex(0);
+    setThreadSearchFilterOnly(false);
+  }, []);
+
+  const handlePrevThreadMatch = React.useCallback(() => {
+    if (threadMatches.length === 0) return;
+    setThreadSearchIndex((prev) => (prev - 1 + threadMatches.length) % threadMatches.length);
+  }, [threadMatches.length]);
+
+  const handleNextThreadMatch = React.useCallback(() => {
+    if (threadMatches.length === 0) return;
+    setThreadSearchIndex((prev) => (prev + 1) % threadMatches.length);
+  }, [threadMatches.length]);
+
+  React.useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!visibleActiveSession || sheetOpen) return;
+      if (!e.altKey && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        openAndFocusThreadSearch();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [openAndFocusThreadSearch, sheetOpen, visibleActiveSession]);
+
+  React.useEffect(() => {
+    setThreadSearchIndex((prev) => {
+      if (threadMatches.length === 0) return 0;
+      return prev >= threadMatches.length ? 0 : Math.max(0, prev);
+    });
+  }, [threadMatches.length]);
+
+  React.useEffect(() => {
+    const pending = pendingJumpRef.current;
+    if (!pending || loadingSession || visibleActiveSession?.session_key !== pending.sessionKey) {
+      return;
+    }
+    if (threadMatches.length > 0) {
+      const openId = `open-${pending.sessionKey}`;
+      const foundIdx = pending.targetOpen
+        ? threadMatches.findIndex((m) => m.id === openId)
+        : pending.eventUid
+          ? threadMatches.findIndex((m) => m.eventUid === pending.eventUid)
+          : 0;
+      setThreadSearchIndex(foundIdx >= 0 ? foundIdx : 0);
+    } else {
+      setThreadSearchIndex(0);
+    }
+    pendingJumpRef.current = null;
+  }, [loadingSession, threadMatches, visibleActiveSession?.session_key]);
+
+  const activeMatchId =
+    activeThreadQuery && threadMatches.length > 0
+      ? threadMatches[Math.min(threadSearchIndex, threadMatches.length - 1)]?.id || ''
+      : '';
+
+  React.useEffect(() => {
+    if (!activeThreadQuery || !activeMatchId) return;
+    const raf = requestAnimationFrame(() => {
+      const nodes = document.querySelectorAll('[data-thread-msg-id]');
+      for (const el of nodes) {
+        if (el.getAttribute('data-thread-msg-id') === activeMatchId) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          break;
+        }
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeMatchId, activeThreadQuery]);
+
   // Actions
   const handleSelectSession = React.useCallback(
     async (sessionKey: string) => {
+      const sidebarQ = searchQueryRef.current.trim();
+      const clicked = allSourceSessionsRef.current.find((s) => s.session_key === sessionKey);
+      if (
+        sidebarQ &&
+        clicked &&
+        (clicked.match_source === 'comment' || clicked.match_source === 'body')
+      ) {
+        pendingJumpRef.current = {
+          sessionKey,
+          query: sidebarQ,
+          eventUid: clicked.match_event_uid || '',
+          targetOpen: clicked.match_source === 'body',
+        };
+        setThreadSearchOpen(true);
+        setThreadSearchQuery(sidebarQ);
+        setThreadSearchIndex(0);
+        setThreadSearchFilterOnly(false);
+      } else if (activeSessionRef.current?.session_key !== sessionKey) {
+        pendingJumpRef.current = null;
+        setThreadSearchOpen(false);
+        setThreadSearchQuery('');
+        setThreadSearchIndex(0);
+        setThreadSearchFilterOnly(false);
+      }
+
       if (activeSessionRef.current?.session_key !== sessionKey) {
         setSpeakerFilter('');
         setExpandedBotIds({});
@@ -1297,10 +1517,14 @@ export default function WakeupApp() {
   const diagBannerTransient = hasAuthErr ? isTransientAuthErr : isTransientSidecarErr;
   const serverOutdated =
     legacyServerDetected ||
-    Boolean(serverBootVersion && serverBootVersion !== CLIENT_UI_VERSION) ||
-    Boolean(serverBootVersion && serverPluginVersion && serverBootVersion !== serverPluginVersion);
+    Boolean(serverBootVersion && serverPluginVersion && serverBootVersion !== serverPluginVersion) ||
+    Boolean(serverBootVersion && compareSemver(serverBootVersion, CLIENT_UI_VERSION) < 0);
   const uiOutdated =
-    !serverOutdated && Boolean(serverPluginVersion && serverPluginVersion !== CLIENT_UI_VERSION);
+    !serverOutdated &&
+    Boolean(
+      (serverPluginVersion && compareSemver(CLIENT_UI_VERSION, serverPluginVersion) < 0) ||
+        (serverBootVersion && compareSemver(CLIENT_UI_VERSION, serverBootVersion) < 0)
+    );
   const pollNote = sidecar?.lastPollAt
     ? `上次同步 ${formatRelativeTime(sidecar.lastPollAt)}`
     : sidecar?.status || '待机';
@@ -1458,7 +1682,7 @@ export default function WakeupApp() {
             <span className="truncate">
               {serverOutdated
                 ? `后台 MCP 服务进程仍为旧版本${serverBootVersion ? ` (v${serverBootVersion})` : ''}，当前界面为 v${CLIENT_UI_VERSION}；请在插件管理中停用后再重新启用「GitHub Wakeup」（或重启 Antigravity）以刷新后端。`
-                : `插件已更新至 v${serverPluginVersion}（当前页面为 v${CLIENT_UI_VERSION}），请关闭标签后重新打开以加载最新界面。`}
+                : `插件已更新至 v${serverPluginVersion || serverBootVersion}（当前页面为 v${CLIENT_UI_VERSION}），请关闭标签后重新打开以加载最新界面。`}
             </span>
           </div>
         )}
@@ -1614,6 +1838,7 @@ export default function WakeupApp() {
             activeSessionKey={visibleActiveSession?.session_key || null}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
+            searching={searchingSidebar}
             repoScope={repoScope}
             onRepoScopeChange={(scope) => void handleRepoScopeChange(scope)}
             paneId={PANE_ID}
@@ -1863,6 +2088,27 @@ export default function WakeupApp() {
                     });
                     showToast('已更新该条目路由策略');
                   }}
+                  threadSearchOpen={threadSearchOpen}
+                  onToggleThreadSearch={() => {
+                    if (threadSearchOpen) handleCloseThreadSearch();
+                    else openAndFocusThreadSearch();
+                  }}
+                  threadSearchQuery={threadSearchQuery}
+                  onThreadSearchQueryChange={(q) => {
+                    pendingJumpRef.current = null;
+                    setThreadSearchQuery(q);
+                    setThreadSearchIndex(0);
+                  }}
+                  threadSearchInputRef={threadSearchInputRef}
+                  threadMatchCount={threadMatches.length}
+                  threadMatchIndex={threadSearchIndex}
+                  onPrevThreadMatch={handlePrevThreadMatch}
+                  onNextThreadMatch={handleNextThreadMatch}
+                  threadSearchFilterOnly={threadSearchFilterOnly}
+                  onToggleThreadSearchFilterOnly={() =>
+                    setThreadSearchFilterOnly((prev) => !prev)
+                  }
+                  onCloseThreadSearch={handleCloseThreadSearch}
                 />
 
                 {/* shadcn/ui AI Elements MessageScroller Viewport */}
@@ -1878,16 +2124,34 @@ export default function WakeupApp() {
                       className="px-4 pb-8 pt-4 sm:px-6"
                     >
                       <MessageScrollerContent className="mx-auto w-full max-w-[780px] gap-4">
-                        <MessageScrollerItem messageId={`open-${visibleActiveSession.session_key}`}>
-                          <OpeningContextCard
-                            session={visibleActiveSession}
-                            openParsed={parsedThread.openParsed}
-                            collapseHtmlComments={collapseComments}
-                            onOpenLink={openExternalUrl}
-                            onQuote={handleSetQuote}
-                            onCopy={copyTextSafe}
-                          />
-                        </MessageScrollerItem>
+                        {(() => {
+                          const openId = `open-${visibleActiveSession.session_key}`;
+                          const openMatched = Boolean(activeThreadQuery && matchedIdSet.has(openId));
+                          const openActive = Boolean(activeThreadQuery && activeMatchId === openId);
+                          const showOpenCard = !(
+                            threadSearchFilterOnly &&
+                            activeThreadQuery &&
+                            !openMatched
+                          );
+                          if (!showOpenCard) return null;
+                          return (
+                            <MessageScrollerItem messageId={openId}>
+                              <div data-thread-msg-id={openId}>
+                                <OpeningContextCard
+                                  session={visibleActiveSession}
+                                  openParsed={parsedThread.openParsed!}
+                                  collapseHtmlComments={collapseComments}
+                                  highlightQuery={activeThreadQuery}
+                                  searchMatched={openMatched}
+                                  searchActive={openActive}
+                                  onOpenLink={openExternalUrl}
+                                  onQuote={handleSetQuote}
+                                  onCopy={copyTextSafe}
+                                />
+                              </div>
+                            </MessageScrollerItem>
+                          );
+                        })()}
 
                         {(() => {
                           type ParsedItem = (typeof parsedThread.items)[number];
@@ -1897,6 +2161,8 @@ export default function WakeupApp() {
 
                           const renderToolRow = (item: ParsedItem) => {
                             const { ev, evKey, kind, parsed } = item;
+                            const isMatched = Boolean(activeThreadQuery && matchedIdSet.has(evKey));
+                            const isActiveMatch = Boolean(activeThreadQuery && activeMatchId === evKey);
                             if (kind === 'system') {
                               const meta = (ev.metadata || {}) as Record<string, unknown>;
                               const sysTarget =
@@ -1920,57 +2186,67 @@ export default function WakeupApp() {
                                   : ev.event_type === 'system_ci'
                                     ? 'CI Workflow'
                                     : 'Wakeup 投递';
-                              const isOpen = !collapseBots || Boolean(expandedBotIds[evKey]);
+                              const isOpen =
+                                !collapseBots || Boolean(expandedBotIds[evKey]) || isMatched;
 
                               return (
-                                <ToolTraceRow
-                                  key={evKey}
-                                  eventType={ev.event_type}
-                                  name={sysName}
-                                  recipient={sysTarget}
-                                  severity={sev}
-                                  summary={stripHtmlAndMarkdownToPlain(ev.body || '', 96)}
-                                  bodyText={ev.body || ''}
-                                  rawBodyForCopy={ev.body || ''}
-                                  htmlUrl={ev.html_url}
-                                  pillCode={pillCode}
-                                  createdAtMs={ev.created_at_ms}
-                                  isOpen={isOpen}
-                                  onToggleOpen={(open) =>
-                                    setExpandedBotIds((prev) => ({ ...prev, [evKey]: open }))
-                                  }
-                                  collapseHtmlComments={collapseComments}
-                                  onOpenLink={openExternalUrl}
-                                  onCopy={copyTextSafe}
-                                />
+                                <div key={evKey} data-thread-msg-id={evKey}>
+                                  <ToolTraceRow
+                                    eventType={ev.event_type}
+                                    name={sysName}
+                                    recipient={sysTarget}
+                                    severity={sev}
+                                    summary={stripHtmlAndMarkdownToPlain(ev.body || '', 96)}
+                                    bodyText={ev.body || ''}
+                                    rawBodyForCopy={ev.body || ''}
+                                    htmlUrl={ev.html_url}
+                                    pillCode={pillCode}
+                                    createdAtMs={ev.created_at_ms}
+                                    isOpen={isOpen}
+                                    onToggleOpen={(open) =>
+                                      setExpandedBotIds((prev) => ({ ...prev, [evKey]: open }))
+                                    }
+                                    collapseHtmlComments={collapseComments}
+                                    highlightQuery={activeThreadQuery}
+                                    searchMatched={isMatched}
+                                    searchActive={isActiveMatch}
+                                    onOpenLink={openExternalUrl}
+                                    onCopy={copyTextSafe}
+                                  />
+                                </div>
                               );
                             }
 
                             if (kind === 'bot' && parsed) {
-                              const isOpen = !collapseBots || Boolean(expandedBotIds[evKey]);
+                              const isOpen =
+                                !collapseBots || Boolean(expandedBotIds[evKey]) || isMatched;
                               return (
-                                <ToolTraceRow
-                                  key={evKey}
-                                  eventType={ev.event_type}
-                                  name={parsed.displayName}
-                                  recipient={parsed.recipient}
-                                  intent={parsed.intent}
-                                  intentTone={parsed.intentTone}
-                                  severity={parsed.botSeverity}
-                                  summary={parsed.summary}
-                                  bodyText={collapseComments ? parsed.cleanBody : ev.body || ''}
-                                  rawBodyForCopy={ev.body || ''}
-                                  htmlUrl={ev.html_url}
-                                  createdAtMs={ev.created_at_ms}
-                                  isOpen={isOpen}
-                                  onToggleOpen={(open) =>
-                                    setExpandedBotIds((prev) => ({ ...prev, [evKey]: open }))
-                                  }
-                                  collapseHtmlComments={collapseComments}
-                                  onOpenLink={openExternalUrl}
-                                  onQuote={() => handleSetQuote(parsed.displayName, ev.body || '')}
-                                  onCopy={copyTextSafe}
-                                />
+                                <div key={evKey} data-thread-msg-id={evKey}>
+                                  <ToolTraceRow
+                                    eventType={ev.event_type}
+                                    name={parsed.displayName}
+                                    recipient={parsed.recipient}
+                                    intent={parsed.intent}
+                                    intentTone={parsed.intentTone}
+                                    severity={parsed.botSeverity}
+                                    summary={parsed.summary}
+                                    bodyText={collapseComments ? parsed.cleanBody : ev.body || ''}
+                                    rawBodyForCopy={ev.body || ''}
+                                    htmlUrl={ev.html_url}
+                                    createdAtMs={ev.created_at_ms}
+                                    isOpen={isOpen}
+                                    onToggleOpen={(open) =>
+                                      setExpandedBotIds((prev) => ({ ...prev, [evKey]: open }))
+                                    }
+                                    collapseHtmlComments={collapseComments}
+                                    highlightQuery={activeThreadQuery}
+                                    searchMatched={isMatched}
+                                    searchActive={isActiveMatch}
+                                    onOpenLink={openExternalUrl}
+                                    onQuote={() => handleSetQuote(parsed.displayName, ev.body || '')}
+                                    onCopy={copyTextSafe}
+                                  />
+                                </div>
                               );
                             }
                             return null;
@@ -1992,6 +2268,13 @@ export default function WakeupApp() {
                           };
 
                           for (const item of parsedThread.items) {
+                            if (
+                              threadSearchFilterOnly &&
+                              activeThreadQuery &&
+                              !matchedIdSet.has(item.evKey)
+                            ) {
+                              continue;
+                            }
                             if (item.kind === 'system' || item.kind === 'bot') {
                               prevChatSig = '';
                               traceRun.push(item);
@@ -2007,6 +2290,8 @@ export default function WakeupApp() {
                               Boolean(speakerFilter) &&
                               parsed.displayName !== speakerFilter &&
                               parsed.recipient !== speakerFilter;
+                            const isMatched = Boolean(activeThreadQuery && matchedIdSet.has(evKey));
+                            const isActiveMatch = Boolean(activeThreadQuery && activeMatchId === evKey);
 
                             blocks.push(
                               <MessageScrollerItem
@@ -2015,22 +2300,58 @@ export default function WakeupApp() {
                                 scrollAnchor={Boolean(parsed.isMine)}
                                 className={grouped ? '-mt-2.5' : undefined}
                               >
-                                <ChatMessageRow
-                                  event={ev}
-                                  parsed={parsed}
-                                  grouped={grouped}
-                                  dimmed={dimmed}
-                                  collapseHtmlComments={collapseComments}
-                                  onOpenLink={openExternalUrl}
-                                  onQuote={handleSetQuote}
-                                  onCopy={copyTextSafe}
-                                />
+                                <div data-thread-msg-id={evKey}>
+                                  <ChatMessageRow
+                                    event={ev}
+                                    parsed={parsed}
+                                    grouped={grouped}
+                                    dimmed={dimmed}
+                                    collapseHtmlComments={collapseComments}
+                                    highlightQuery={activeThreadQuery}
+                                    searchMatched={isMatched}
+                                    searchActive={isActiveMatch}
+                                    onOpenLink={openExternalUrl}
+                                    onQuote={handleSetQuote}
+                                    onCopy={copyTextSafe}
+                                  />
+                                </div>
                               </MessageScrollerItem>
                             );
                           }
                           flushTraceRun();
                           return blocks;
                         })()}
+
+                        {threadSearchFilterOnly &&
+                          activeThreadQuery &&
+                          threadMatches.length === 0 && (
+                            <div className="my-6 flex flex-col items-center gap-2 rounded-xl border border-dashed bg-muted/25 px-4 py-6 text-center">
+                              <p className="text-xs text-muted-foreground">
+                                没有匹配「{activeThreadQuery}」的消息
+                              </p>
+                              <div className="flex items-center gap-2">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={() => setThreadSearchFilterOnly(false)}
+                                >
+                                  取消仅看命中
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="xs"
+                                  onClick={() => {
+                                    setThreadSearchQuery('');
+                                    setThreadSearchFilterOnly(false);
+                                  }}
+                                >
+                                  清空搜索词
+                                </Button>
+                              </div>
+                            </div>
+                          )}
                       </MessageScrollerContent>
                     </MessageScrollerViewport>
                     <MessageScrollerButton

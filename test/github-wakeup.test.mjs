@@ -3612,3 +3612,264 @@ test('markAllSessionsRead & app_mark_all_read clear unread_count cleanly while p
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('full-text search covers s.body, t.body, authors, multi-term AND, LIKE escaping, snippets, and right-panel search UI markers', async () => {
+  const tmpData = makeTempDir('gw-search-fulltext-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase, tokenizeSearchTerms, escapeSqlLike, buildSearchSnippet } = await import(
+    '../src/shared/db.mjs'
+  );
+  const { saveConfig, upsertProjectConfig } = await import('../src/shared/config.mjs');
+  const db = openDatabase();
+  let mcpChild = null;
+
+  try {
+    assert.deepEqual(tokenizeSearchTerms('  Alpha   beta ALPHA beta  '), ['alpha', 'beta']);
+    assert.equal(escapeSqlLike('100%_foo\\bar'), '100\\%\\_foo\\\\bar');
+    const longText =
+      '<!-- hidden comment --> Start of long opening body that leads up to the uniqueMarker term in the middle and continues with lots of extra context well past the snippet length limit.';
+    const snippet = buildSearchSnippet(longText, ['uniquemarker'], 60);
+    assert.ok(snippet.includes('uniqueMarker'));
+    assert.ok(!snippet.includes('<!--'));
+    assert.ok(!snippet.includes('\u00b7'));
+
+    saveConfig({ demoMode: false, demoCleared: true, wakeupEnabled: false });
+    upsertProjectConfig({ id: 'proj-alpha', repo: 'acme/alpha', alias: 'alpha', agentId: 'dev-bot' });
+    upsertProjectConfig({ id: 'proj-beta', repo: 'acme/beta', alias: 'beta', agentId: 'dev-bot' });
+
+    db.upsertSessions([
+      {
+        session_key: 'acme/alpha#101',
+        project_id: 'proj-alpha',
+        repo: 'acme/alpha',
+        number: 101,
+        kind: 'issue',
+        title: 'Auth fix',
+        body: 'Investigate OAuth token expiry in staging environment',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/alpha/issues/101',
+        labels: [{ name: 'bug', color: 'd93f0b' }],
+        last_event_at: 2000,
+        updated_at_iso: '2026-12-08T01:00:00Z',
+        unread_count: 5,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/alpha#102',
+        project_id: 'proj-alpha',
+        repo: 'acme/alpha',
+        number: 102,
+        kind: 'pr',
+        title: 'Payment retry logic',
+        body: 'Initial opening summary without search target',
+        state: 'open',
+        author_login: 'bob',
+        html_url: 'https://github.com/acme/alpha/pull/102',
+        last_event_at: 4000,
+        updated_at_iso: '2026-12-08T02:00:00Z',
+        unread_count: 0,
+        source: 'github',
+      },
+      {
+        session_key: 'acme/beta#103',
+        project_id: 'proj-beta',
+        repo: 'acme/beta',
+        number: 103,
+        kind: 'issue',
+        title: 'Beta webhook handler',
+        body: 'Cross repo canary_trace details inside beta opening body',
+        state: 'open',
+        author_login: 'alice',
+        html_url: 'https://github.com/acme/beta/issues/103',
+        last_event_at: 5000,
+        updated_at_iso: '2026-12-08T03:00:00Z',
+        unread_count: 0,
+        source: 'github',
+      },
+    ]);
+
+    db.upsertTimelineEvents('acme/alpha#101', [
+      {
+        event_uid: 'ev-c1',
+        event_type: 'comment',
+        author_login: 'bob',
+        body: 'Reproduced 100% failure on foo_bar and path a\\b during verification.',
+        created_at_ms: 1900,
+      },
+    ]);
+    db.upsertTimelineEvents('acme/alpha#102', [
+      {
+        event_uid: 'ev-c2',
+        event_type: 'comment',
+        author_login: 'alice',
+        body: 'First status update before canary check.',
+        created_at_ms: 3500,
+      },
+      {
+        event_uid: 'ev-c3',
+        event_type: 'comment',
+        author_login: 'charlie',
+        body: 'Retry backoff token canary_trace succeeded after three attempts.',
+        created_at_ms: 3900,
+      },
+    ]);
+
+    // 1. Opening s.body search & snippet
+    const bodyHits = db.searchSessionsWithSnippets({ query: 'expiry' });
+    assert.deepEqual(
+      bodyHits.map((s) => s.session_key),
+      ['acme/alpha#101']
+    );
+    assert.equal(bodyHits[0].match_source, 'body');
+    assert.equal(bodyHits[0].match_author, 'alice');
+    assert.equal(bodyHits[0].match_event_uid, '');
+    assert.ok(bodyHits[0].match_snippet.includes('expiry'));
+
+    // 2. Comment t.body search & snippet with project scoping + time-desc sort regardless of unread_count
+    const commentHitsAlpha = db.searchSessionsWithSnippets({
+      projectId: 'proj-alpha',
+      query: 'canary_trace',
+    });
+    assert.deepEqual(
+      commentHitsAlpha.map((s) => s.session_key),
+      ['acme/alpha#102']
+    );
+    assert.equal(commentHitsAlpha[0].match_source, 'comment');
+    assert.equal(commentHitsAlpha[0].match_author, 'charlie');
+    assert.equal(commentHitsAlpha[0].match_event_uid, 'ev-c3');
+    assert.equal(commentHitsAlpha[0].match_count, 1);
+    assert.ok(commentHitsAlpha[0].match_snippet.includes('canary_trace'));
+
+    // Strictly time-descending even when unread=5 is older than unread=0
+    const alphaOrdered = db.listSessions({ projectId: 'proj-alpha' });
+    assert.deepEqual(
+      alphaOrdered.map((s) => s.session_key),
+      ['acme/alpha#102', 'acme/alpha#101']
+    );
+
+    // 3. Author search (session author & timeline author)
+    assert.deepEqual(
+      db.listSessions({ query: 'charlie' }).map((s) => s.session_key),
+      ['acme/alpha#102']
+    );
+    assert.deepEqual(
+      db.listSessions({ query: 'alice' }).map((s) => s.session_key),
+      ['acme/beta#103', 'acme/alpha#101', 'acme/alpha#102'].sort((a, b) => {
+        const order = { 'acme/beta#103': 0, 'acme/alpha#102': 1, 'acme/alpha#101': 2 };
+        return order[a] - order[b];
+      })
+    );
+
+    // 4. Multi-term AND across title + comment
+    assert.deepEqual(
+      db.listSessions({ query: 'payment canary_trace' }).map((s) => s.session_key),
+      ['acme/alpha#102']
+    );
+    assert.deepEqual(db.listSessions({ query: 'payment nonexistent_xyz' }), []);
+
+    // 5. SQLite LIKE wildcard escaping
+    assert.deepEqual(
+      db.listSessions({ query: '100%' }).map((s) => s.session_key),
+      ['acme/alpha#101']
+    );
+    assert.deepEqual(
+      db.listSessions({ query: 'foo_bar' }).map((s) => s.session_key),
+      ['acme/alpha#101']
+    );
+    assert.deepEqual(
+      db.listSessions({ query: 'a\\b' }).map((s) => s.session_key),
+      ['acme/alpha#101']
+    );
+
+    // 6. #number & title meta source
+    assert.deepEqual(
+      db.listSessions({ query: '#102' }).map((s) => s.session_key),
+      ['acme/alpha#102']
+    );
+    const titleHit = db.searchSessionsWithSnippets({ query: 'webhook' });
+    assert.equal(titleHit[0].match_source, 'title');
+    const metaHit = db.searchSessionsWithSnippets({ query: 'bug' });
+    assert.equal(metaHit[0].match_source, 'meta');
+
+    // 7. MCP stdio app_search_sessions with projectId scoping and snippets
+    const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+    mcpChild = spawn(process.execPath, [serverPath], {
+      env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const rpc = createJsonRpcClient(mcpChild);
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: 'gw-search-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const rpcSearch = await rpc.request('tools/call', {
+      name: 'app_search_sessions',
+      arguments: { query: 'canary_trace', projectId: 'proj-alpha', filter: 'all', limit: 50 },
+    });
+    const returned = rpcSearch.structuredContent.sessions;
+    assert.equal(returned.length, 1);
+    assert.equal(returned[0].session_key, 'acme/alpha#102');
+    assert.equal(returned[0].match_source, 'comment');
+    assert.equal(returned[0].match_author, 'charlie');
+    assert.equal(returned[0].match_event_uid, 'ev-c3');
+    assert.equal(returned[0].match_count, 1);
+    assert.ok(returned[0].match_snippet.includes('canary_trace'));
+
+    // 8. UI source labels, built dist/app.html markers, zero middle dots, zero innerHTML
+    const headerSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'conversation-header.tsx'),
+      'utf8'
+    );
+    const appSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'src', 'ui', 'App.tsx'), 'utf8');
+    const sidebarSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'session-sidebar.tsx'),
+      'utf8'
+    );
+    const highlightSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'lib', 'highlight.tsx'),
+      'utf8'
+    );
+    const mdViewSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'markdown-view.tsx'),
+      'utf8'
+    );
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+
+    assert.ok(headerSrc.includes('仅看命中'));
+    assert.ok(headerSrc.includes('搜索当前会话消息内容'));
+    assert.ok(headerSrc.includes('在当前会话中搜索'));
+    assert.ok(appSrc.includes('compareSemver'));
+    assert.ok(appSrc.includes('插件已更新至'));
+    assert.ok(sidebarSrc.includes('gw-search-snippet'));
+    for (const marker of [
+      'gw-thread-search-toggle',
+      'gw-thread-search-bar',
+      'gw-thread-search-input',
+      'gw-search-snippet',
+      'gw-search-mark',
+    ]) {
+      assert.ok(distHtml.includes(marker), `dist/app.html missing marker ${marker}`);
+    }
+    assert.ok(!distHtml.includes('\u00b7'));
+    for (const src of [headerSrc, appSrc, sidebarSrc, highlightSrc, mdViewSrc]) {
+      assert.ok(!src.includes('\u00b7'));
+      assert.ok(!src.includes('innerHTML'));
+      assert.ok(!src.includes('dangerouslySetInnerHTML'));
+    }
+  } finally {
+    if (mcpChild && !mcpChild.killed) {
+      mcpChild.kill('SIGTERM');
+    }
+    db.close();
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

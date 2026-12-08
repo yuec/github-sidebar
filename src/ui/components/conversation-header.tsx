@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   BellOff,
   Bot,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   Link2,
   Mail,
@@ -10,6 +12,8 @@ import {
   MoreHorizontal,
   Pin,
   RefreshCw,
+  Search,
+  X,
   Zap,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -32,6 +36,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { highlightPlainText } from '@/lib/highlight';
 import { getParticipantDotClass } from '@/lib/tones';
 import type { ProjectConfig, SessionItem } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -63,6 +68,18 @@ export interface ConversationHeaderProps {
   onToggleMute: () => void;
   onSaveBinding: (conversationId: string) => Promise<void>;
   onChangeRouteOverride: (routeMode: string) => Promise<void>;
+  threadSearchOpen?: boolean;
+  onToggleThreadSearch?: () => void;
+  threadSearchQuery?: string;
+  onThreadSearchQueryChange?: (q: string) => void;
+  threadSearchInputRef?: React.RefObject<HTMLInputElement | null>;
+  threadMatchCount?: number;
+  threadMatchIndex?: number;
+  onPrevThreadMatch?: () => void;
+  onNextThreadMatch?: () => void;
+  threadSearchFilterOnly?: boolean;
+  onToggleThreadSearchFilterOnly?: () => void;
+  onCloseThreadSearch?: () => void;
 }
 
 const VALID_MODES = ['active-pane', 'per-project', 'notify-only'] as const;
@@ -89,6 +106,18 @@ export function ConversationHeader({
   onToggleMute,
   onSaveBinding,
   onChangeRouteOverride,
+  threadSearchOpen = false,
+  onToggleThreadSearch,
+  threadSearchQuery = '',
+  onThreadSearchQueryChange,
+  threadSearchInputRef,
+  threadMatchCount = 0,
+  threadMatchIndex = 0,
+  onPrevThreadMatch,
+  onNextThreadMatch,
+  threadSearchFilterOnly = false,
+  onToggleThreadSearchFilterOnly,
+  onCloseThreadSearch,
 }: ConversationHeaderProps) {
   const [bindingOpen, setBindingOpen] = React.useState(false);
   const [bindInput, setBindInput] = React.useState(session.bound_conversation_id || '');
@@ -150,6 +179,17 @@ export function ConversationHeader({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          <Button
+            id="gw-thread-search-toggle"
+            type="button"
+            variant={threadSearchOpen ? 'secondary' : 'ghost'}
+            size="icon"
+            title="在当前会话中搜索 (⌘F / Ctrl+F)"
+            aria-label="在当前会话中搜索"
+            onClick={onToggleThreadSearch}
+          >
+            <Search className="h-3.5 w-3.5" />
+          </Button>
           {botCount > 0 && (
             <Button
               variant={collapseBots ? 'ghost' : 'secondary'}
@@ -226,8 +266,90 @@ export function ConversationHeader({
       </div>
 
       <h2 className="mt-1 text-[15px] font-semibold leading-snug tracking-tight text-foreground">
-        {session.title}
+        {threadSearchOpen && threadSearchQuery.trim()
+          ? highlightPlainText(session.title, threadSearchQuery, 'hdr-title')
+          : session.title}
       </h2>
+
+      {threadSearchOpen && (
+        <div
+          id="gw-thread-search-bar"
+          className="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg border bg-muted/40 px-2 py-1.5"
+        >
+          <div className="relative flex min-w-[160px] flex-1 items-center">
+            <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-muted-foreground" />
+            <Input
+              id="gw-thread-search-input"
+              ref={threadSearchInputRef}
+              value={threadSearchQuery}
+              onChange={(e) => onThreadSearchQueryChange?.(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  onCloseThreadSearch?.();
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (e.shiftKey) onPrevThreadMatch?.();
+                  else onNextThreadMatch?.();
+                }
+              }}
+              placeholder="搜索当前会话消息内容..."
+              className="h-7 bg-background pl-7 pr-2 text-xs"
+            />
+          </div>
+          {Boolean(threadSearchQuery.trim()) && (
+            <span className="shrink-0 px-1 text-[11px] tabular-nums text-muted-foreground">
+              {threadMatchCount > 0 ? `${threadMatchIndex + 1} / ${threadMatchCount}` : '0 / 0'}
+            </span>
+          )}
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              aria-label="上一条命中"
+              title="上一条命中 (Shift+Enter)"
+              disabled={threadMatchCount <= 0}
+              onClick={onPrevThreadMatch}
+            >
+              <ChevronUp className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              aria-label="下一条命中"
+              title="下一条命中 (Enter)"
+              disabled={threadMatchCount <= 0}
+              onClick={onNextThreadMatch}
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+          <Button
+            type="button"
+            variant={threadSearchFilterOnly ? 'secondary' : 'ghost'}
+            size="xs"
+            className="h-6 px-2 text-[11px]"
+            onClick={onToggleThreadSearchFilterOnly}
+          >
+            仅看命中
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="h-6 w-6"
+            aria-label="关闭会话内搜索"
+            title="关闭搜索 (Esc)"
+            onClick={onCloseThreadSearch}
+          >
+            <X className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      )}
 
       {(showParticipants || session.labels?.length > 0 || showBindingTrigger) && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
