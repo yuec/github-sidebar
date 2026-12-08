@@ -70,6 +70,11 @@ export interface SessionSidebarProps {
   repoScope: string;
   onRepoScopeChange: (scope: string) => void;
   isUnboundWorkspace?: boolean;
+  workspaceSource?: string;
+  showQuickBindBar?: boolean;
+  onDismissQuickBind?: () => void;
+  onOpenRepoPicker?: (tab?: 'github' | 'local' | 'configured') => void;
+  inlineRepoPicker?: React.ReactNode;
   paneId?: string;
   isConversationPane?: boolean;
   isDemoActive?: boolean;
@@ -120,6 +125,11 @@ export function SessionSidebar({
   repoScope,
   onRepoScopeChange,
   isUnboundWorkspace = false,
+  workspaceSource = 'global_active',
+  showQuickBindBar = false,
+  onDismissQuickBind,
+  onOpenRepoPicker,
+  inlineRepoPicker,
   paneId = '',
   isConversationPane = false,
   isDemoActive = false,
@@ -389,6 +399,73 @@ export function SessionSidebar({
           </div>
         )}
 
+        {showQuickBindBar &&
+          isConversationPane &&
+          !isDemoActive &&
+          projects.length > 0 &&
+          !effectiveLockedProjectId &&
+          effectiveScope === 'auto' &&
+          workspaceSource !== 'conversation' &&
+          !unsupportedNotice && (
+            <div
+              id="gw-quick-bind-bar"
+              className="space-y-1.5 rounded-md border border-dashed border-sidebar-border bg-muted/40 px-2 py-1.5 text-[11px]"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="truncate font-medium text-foreground">
+                  未自动识别当前项目，点选本窗格仓库
+                </span>
+                {onDismissQuickBind && (
+                  <button
+                    type="button"
+                    aria-label="本次仅浏览"
+                    title="仅浏览本次"
+                    onClick={onDismissQuickBind}
+                    className="cursor-pointer text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {projects.slice(0, 4).map((p) => (
+                  <Button
+                    key={p.id}
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="h-5 max-w-[130px] truncate px-1.5 font-mono text-[10.5px]"
+                    onClick={() => onRepoScopeChange(p.id)}
+                  >
+                    {p.alias || p.repo}
+                  </Button>
+                ))}
+                {onOpenRepoPicker && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-5 px-1.5 text-[10.5px]"
+                    onClick={() => onOpenRepoPicker('github')}
+                  >
+                    + 其他仓库
+                  </Button>
+                )}
+                {projects.length > 1 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-5 px-1.5 text-[10.5px] text-muted-foreground"
+                    onClick={() => onRepoScopeChange('all')}
+                  >
+                    全部浏览
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+
         {!isDemoActive && scopedProjects.length > 0 && onToggleOnlyMine && (
           <div
             id="gw-only-mine-bar"
@@ -486,28 +563,30 @@ export function SessionSidebar({
       {/* Session Groups */}
       <div className="flex-1 overflow-y-auto px-1.5 pb-4 pt-1.5">
         {projects.length === 0 ? (
-          <div className="m-1.5 space-y-2.5 rounded-xl border bg-background p-3.5">
-            <div className="text-[13px] font-semibold text-foreground">开始监控 GitHub 仓库</div>
-            <p className="text-[11.5px] leading-relaxed text-muted-foreground">
-              可扫描本地代码目录、手动输入仓库，或导入旧版配置。首次接入默认只建基线且关闭自动唤醒。
-            </p>
-            <div className="flex flex-col gap-1.5">
-              <Button size="sm" onClick={onScanWorkspace}>
-                扫描当前工作区或本地文件夹
-              </Button>
-              <Button variant="outline" size="sm" onClick={onAddManualRepo}>
-                手动添加仓库 (owner/repo)
-              </Button>
-              {hasLegacyWakeAgents && (
-                <Button variant="outline" size="sm" onClick={onOpenLegacyImport}>
-                  从 ~/.wake-agent 导入 ({legacyWakeAgentIds.join(', ')})
+          inlineRepoPicker ?? (
+            <div className="m-1.5 space-y-2.5 rounded-xl border bg-background p-3.5">
+              <div className="text-[13px] font-semibold text-foreground">开始监控 GitHub 仓库</div>
+              <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+                可扫描本地代码目录、手动输入仓库，或导入旧版配置。首次接入默认只建基线且关闭自动唤醒。
+              </p>
+              <div className="flex flex-col gap-1.5">
+                <Button size="sm" onClick={onScanWorkspace}>
+                  扫描当前工作区或本地文件夹
                 </Button>
-              )}
-              <Button variant="ghost" size="sm" onClick={onRestoreDemo}>
-                查看示例数据 (Demo)
-              </Button>
+                <Button variant="outline" size="sm" onClick={onAddManualRepo}>
+                  手动添加仓库 (owner/repo)
+                </Button>
+                {hasLegacyWakeAgents && (
+                  <Button variant="outline" size="sm" onClick={onOpenLegacyImport}>
+                    从 ~/.wake-agent 导入 ({legacyWakeAgentIds.join(', ')})
+                  </Button>
+                )}
+                <Button variant="ghost" size="sm" onClick={onRestoreDemo}>
+                  查看示例数据 (Demo)
+                </Button>
+              </div>
             </div>
-          </div>
+          )
         ) : scopedProjects.length === 0 && unsupportedNotice ? (
           <div className="m-1.5 space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/8 p-3 text-xs">
             <div className="font-semibold text-amber-800 dark:text-amber-300">

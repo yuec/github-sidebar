@@ -1944,3 +1944,138 @@ export async function maintainProjectHeartbeat(
     body,
   };
 }
+
+const GH_OWNER_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/;
+const GH_REPO_RE = /^[a-zA-Z0-9._-]{1,100}$/;
+
+function validateGitHubOwnerRepo(ownerRaw = '', repoRaw = '') {
+  const owner = String(ownerRaw || '').trim();
+  const repo = String(repoRaw || '').trim().replace(/\.git$/i, '');
+  if (!owner || !repo || repo === '.' || repo === '..') return '';
+  if (!GH_OWNER_RE.test(owner) || !GH_REPO_RE.test(repo)) return '';
+  return `${owner}/${repo}`;
+}
+
+export function parseGitHubRepoInput(raw = '') {
+  const input = String(raw || '').trim();
+  if (!input || /\s/.test(input)) return '';
+
+  // ssh / git@host:owner/repo(.git)
+  const gitScpMatch = input.match(/^git@([^:]+):(.+)$/i);
+  if (gitScpMatch) {
+    const host = gitScpMatch[1].toLowerCase();
+    if (host !== 'github.com') return '';
+    const segs = gitScpMatch[2].replace(/^\/+/, '').split('/').filter(Boolean);
+    return segs.length >= 2 ? validateGitHubOwnerRepo(segs[0], segs[1]) : '';
+  }
+
+  // URL forms: https://github.com/..., http://github.com/..., ssh://git@github.com/...
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(input)) {
+    try {
+      const u = new URL(input);
+      if (u.hostname.toLowerCase() !== 'github.com') return '';
+      const segs = u.pathname.replace(/^\/+/, '').split('/').filter(Boolean);
+      return segs.length >= 2 ? validateGitHubOwnerRepo(segs[0], segs[1]) : '';
+    } catch {
+      return '';
+    }
+  }
+
+  const trimmed = input.replace(/^\/+/, '');
+  const segs = trimmed.split('/').filter(Boolean);
+  if (segs.length < 2) return '';
+  if (segs[0].toLowerCase() === 'github.com') {
+    return segs.length >= 3 ? validateGitHubOwnerRepo(segs[1], segs[2]) : '';
+  }
+  // Reject non-GitHub host-prefixed slugs like gitlab.com/owner/repo or gitee.com/owner/repo
+  if (segs[0].includes('.')) return '';
+  if (segs.length > 2) return '';
+  return validateGitHubOwnerRepo(segs[0], segs[1]);
+}
+
+export async function listAccessibleGitHubRepos(
+  db,
+  { query = '', limit = 50, force = false, runnerFn = null, fetchFn = null, token = undefined } = {}
+) {
+  const clampedLimit = Math.max(1, Math.min(100, Math.round(Number(limit) || 50)));
+  const cleanQuery = String(query || '').trim().toLowerCase();
+  const endpoint =
+    'user/repos?sort=pushed&direction=desc&per_page=100&affiliation=owner,collaborator,organization_member';
+
+  try {
+    const res = await ghApiRequest(db, endpoint, {
+      method: 'GET',
+      useEtag: true,
+      force: Boolean(force),
+      runnerFn,
+      fetchFn,
+      ...(token !== undefined ? { token } : {}),
+    });
+    const rawItems = Array.isArray(res?.data) ? res.data : [];
+    const mapped = [];
+    for (const item of rawItems) {
+      if (!item || typeof item !== 'object') continue;
+      const fullName =
+        String(item.full_name || '').trim() ||
+        (item.owner?.login && item.name ? `${item.owner.login}/${item.name}` : '');
+      const parsedSlug = parseGitHubRepoInput(fullName);
+      if (!parsedSlug) continue;
+      const [ownerPart, namePart] = parsedSlug.split('/');
+      mapped.push({
+        repo: parsedSlug,
+        name: String(item.name || namePart || ''),
+        owner: String(item.owner?.login || ownerPart || ''),
+        description: String(item.description || '').replace(/\s+/g, ' ').trim().slice(0, 140),
+        isPrivate: Boolean(item.private),
+        archived: Boolean(item.archived),
+        pushedAt: String(item.pushed_at || item.updated_at || ''),
+        htmlUrl: String(item.html_url || `https://github.com/${parsedSlug}`),
+        defaultBranch: String(item.default_branch || 'main'),
+        openIssuesCount: Number(item.open_issues_count || 0),
+        permissions: {
+          pull: Boolean(item.permissions?.pull ?? true),
+          push: Boolean(item.permissions?.push),
+          admin: Boolean(item.permissions?.admin),
+        },
+      });
+    }
+
+    mapped.sort((a, b) => {
+      if (a.archived !== b.archived) return Number(a.archived) - Number(b.archived);
+      const ta = a.pushedAt ? Date.parse(a.pushedAt) || 0 : 0;
+      const tb = b.pushedAt ? Date.parse(b.pushedAt) || 0 : 0;
+      if (tb !== ta) return tb - ta;
+      return a.repo.localeCompare(b.repo);
+    });
+
+    const filtered = cleanQuery
+      ? mapped.filter(
+          (r) =>
+            r.repo.toLowerCase().includes(cleanQuery) ||
+            r.owner.toLowerCase().includes(cleanQuery) ||
+            r.description.toLowerCase().includes(cleanQuery)
+        )
+      : mapped;
+
+    return {
+      ok: true,
+      repos: filtered.slice(0, clampedLimit),
+      total: filtered.length,
+      fromCache: Boolean(res?.fromCache),
+      fetchedAt: Date.now(),
+    };
+  } catch (err) {
+    const rawError = String(err?.message || err || 'Failed to list GitHub repositories');
+    const formatted = formatGhApiError(rawError);
+    const isAuthErr = /\b401\b|unauthorized|authentication|not logged into/i.test(rawError);
+    const authFmt = isAuthErr ? formatGhAuthError(rawError) : null;
+    return {
+      ok: false,
+      repos: [],
+      total: 0,
+      error: authFmt?.summary || formatted.summary || rawError,
+      transient: Boolean(authFmt?.transient || formatted.transient),
+      rawError,
+    };
+  }
+}

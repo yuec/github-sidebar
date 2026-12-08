@@ -25,6 +25,13 @@ import {
   ToolTraceRow,
 } from '@/components/ai-conversation';
 import { ConversationHeader, type ParticipantItem } from '@/components/conversation-header';
+import {
+  RepoPickerContent,
+  RepoPickerSheet,
+  type RepoCatalogState,
+  type RepoPickerTab,
+  type RepoPickSelection,
+} from '@/components/repo-picker';
 import { SessionSidebar } from '@/components/session-sidebar';
 import { SettingsSheet, type SettingsTab } from '@/components/settings-sheet';
 import { StartupSkeleton } from '@/components/startup-skeleton';
@@ -58,8 +65,10 @@ import type {
   ImportPreviewPayload,
   PaneWakeupOwner,
   PendingPaneWakeup,
+  PickFolderPayload,
   ProjectConfig,
   QuoteState,
+  RepoCatalogPayload,
   SessionItem,
   SidecarHealth,
   TimelineEvent,
@@ -70,7 +79,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.15';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.16';
 
 function compareSemver(a: string, b: string): number {
   const pa = String(a || '')
@@ -213,6 +222,20 @@ export default function WakeupApp() {
   const [projectFormOpen, setProjectFormOpen] = React.useState(false);
   const [editingProject, setEditingProject] = React.useState<ProjectConfig | null>(null);
   const [legacyOpenDefault, setLegacyOpenDefault] = React.useState(false);
+
+  // Repo Picker & Quick-Bind state
+  const [repoPickerOpen, setRepoPickerOpen] = React.useState(false);
+  const [repoPickerTab, setRepoPickerTab] = React.useState<RepoPickerTab>('github');
+  const [quickBindDismissed, setQuickBindDismissed] = React.useState(false);
+  const [pickingFolder, setPickingFolder] = React.useState(false);
+  const [repoCatalog, setRepoCatalog] = React.useState<RepoCatalogState>({
+    loaded: false,
+    loading: false,
+    authRequired: false,
+    ghAuth: null,
+    repos: [],
+    total: 0,
+  });
 
   // Toast state
   const [toastMsg, setToastMsg] = React.useState<string | null>(null);
@@ -1561,6 +1584,8 @@ export default function WakeupApp() {
       const cnt = summary?.detectedRepos?.length || 0;
       const reg = summary?.registeredCount || 0;
       if (cnt > 0) {
+        setRepoPickerOpen(false);
+        setQuickBindDismissed(true);
         if (summary?.scanSource === 'manual' && summary?.projectIds?.[0]) {
           void handleRepoScopeChange(summary.projectIds[0]);
         }
@@ -1646,6 +1671,181 @@ export default function WakeupApp() {
       }
     },
     [callAppTool, showToast]
+  );
+
+  const openRepoPicker = React.useCallback((nextTab: RepoPickerTab = 'github') => {
+    setRepoPickerTab(nextTab);
+    setRepoPickerOpen(true);
+  }, []);
+
+  const handleLoadGitHubRepos = React.useCallback(
+    async (opts: { query?: string; force?: boolean } = {}) => {
+      setRepoCatalog((prev) => ({ ...prev, loading: true, error: undefined }));
+      try {
+        const res = (await callAppTool(
+          'app_list_github_repos',
+          { query: opts.query || '', force: Boolean(opts.force), limit: 60 },
+          { applyPayload: false }
+        )) as RepoCatalogPayload | undefined;
+        if (!res) {
+          setRepoCatalog((prev) => ({
+            ...prev,
+            loading: false,
+            error: '未收到服务器响应',
+          }));
+          return;
+        }
+        if (res.ghAuth) setGhAuth(res.ghAuth);
+        setRepoCatalog({
+          loaded: true,
+          loading: false,
+          authRequired: Boolean(res.authRequired),
+          ghAuth: res.ghAuth ?? null,
+          repos: Array.isArray(res.repos) ? res.repos : [],
+          total: Number(res.total || 0),
+          error: res.ok === false && !res.authRequired ? res.error || '读取仓库列表失败' : undefined,
+          transient: Boolean(res.transient),
+          platform: res.platform,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/app_list_github_repos|unknown tool|not found/i.test(msg)) {
+          setLegacyServerDetected(true);
+        }
+        setRepoCatalog((prev) => ({
+          ...prev,
+          loading: false,
+          error: msg,
+        }));
+      }
+    },
+    [callAppTool]
+  );
+
+  const handleRefreshAuthAndLoad = React.useCallback(async () => {
+    await handleLoadGitHubRepos({ force: true });
+  }, [handleLoadGitHubRepos]);
+
+  const handlePickLocalFolder = React.useCallback(async (): Promise<string> => {
+    setPickingFolder(true);
+    try {
+      const res = (await callAppTool(
+        'app_pick_local_folder',
+        {},
+        { applyPayload: false }
+      )) as PickFolderPayload | undefined;
+      if (!res) return '';
+      if (!res.supported) {
+        setRepoCatalog((prev) => ({ ...prev, platform: 'unsupported' }));
+        showToast('当前系统不支持弹窗选目录，请直接输入本地路径扫描');
+        return '';
+      }
+      if (res.cancelled) return '';
+      if (!res.ok) {
+        showToast(
+          res.reason === 'invalid_path'
+            ? '所选路径受限（不可为根目录或用户主目录），请选择具体代码仓库目录'
+            : `选择文件夹失败: ${res.error || res.reason || '未知错误'}`
+        );
+        return '';
+      }
+      return res.path || '';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`无法打开目录选择器: ${msg}`);
+      return '';
+    } finally {
+      setPickingFolder(false);
+    }
+  }, [callAppTool, showToast]);
+
+  const handleConfirmRepoPick = React.useCallback(
+    async ({
+      repo,
+      existingProjectId,
+      suggestedCwd,
+      accessMode,
+      takeOver,
+    }: RepoPickSelection) => {
+      const existingProj =
+        (existingProjectId
+          ? projectsRef.current.find((p) => p.id === existingProjectId && !p.isDemo)
+          : null) ||
+        projectsRef.current.find(
+          (p) => !p.isDemo && p.repo.toLowerCase() === repo.toLowerCase()
+        ) ||
+        null;
+      let pid = existingProj?.id || '';
+      let isNewlyAdded = false;
+      const boundConv = boundConversationIdRef.current;
+
+      if (!existingProj) {
+        const alias = repo.split('/')[1] || repo;
+        const res = await callAppTool('app_upsert_project', {
+          project: {
+            repo,
+            alias,
+            cwd: suggestedCwd || '',
+            enabled: true,
+            wakeupEnabled: isConversationPane ? accessMode === 'lock_wakeup' : false,
+            routeMode: 'active-pane',
+          },
+          ...(boundConv ? { conversationId: boundConv } : {}),
+        });
+        pid =
+          res?.savedProject?.id ||
+          res?.projects?.find((p) => !p.isDemo && p.repo.toLowerCase() === repo.toLowerCase())?.id ||
+          '';
+        isNewlyAdded = true;
+      }
+
+      if (!pid) {
+        showToast(`未能保存仓库 ${repo}`);
+        return;
+      }
+
+      userChangedScopeRef.current = true;
+      setRepoScope(pid);
+      writeStoredRepoScope(pid);
+      setRepoPickerOpen(false);
+      setQuickBindDismissed(true);
+
+      const effectiveMode = isConversationPane ? accessMode : 'read_only';
+      if (isConversationPane) {
+        if (effectiveMode === 'lock_wakeup') {
+          userPausedProjectsRef.current.delete(pid);
+          if (existingProj && existingProj.wakeupEnabled === false) {
+            await callAppTool('app_toggle_project_flag', {
+              projectId: pid,
+              wakeupEnabled: true,
+            });
+          }
+          const scopeRes = await syncPaneScope(
+            pid,
+            takeOver
+              ? { forceTakeover: true, receiveWakeup: true, uiScope: pid }
+              : { claimIfUnowned: true, uiScope: pid }
+          );
+          if (scopeRes?.paneScope?.conflict) {
+            showToast(`已切换到 ${repo}（另一窗格正在接收唤醒，可点击切换接管）`);
+          } else {
+            showToast(`已锁定 ${repo} 并开启本窗格唤醒接收`);
+          }
+        } else {
+          userPausedProjectsRef.current.add(pid);
+          await syncPaneScope(pid, { receiveWakeup: false, uiScope: pid });
+          showToast(`已授权只读查看 ${repo}（暂不接收自动唤醒）`);
+        }
+      } else {
+        showToast(`已切换到 ${repo}（仅浏览）`);
+      }
+
+      const hasCachedSessions = sessions.some((s) => s.project_id === pid);
+      if (isNewlyAdded || !hasCachedSessions) {
+        void callAppTool('app_sync_now', { projectId: pid, force: true }).catch(() => {});
+      }
+    },
+    [callAppTool, isConversationPane, sessions, showToast, syncPaneScope]
   );
 
   // Derived flags for banners & status dot
@@ -1832,14 +2032,9 @@ export default function WakeupApp() {
             <Button
               variant="ghost"
               size="icon"
-              title="添加监控仓库"
+              title="选择或添加 GitHub 仓库"
               aria-label="添加项目"
-              onClick={() => {
-                setSheetTab('projects');
-                setEditingProject(null);
-                setProjectFormOpen(true);
-                setSheetOpen(true);
-              }}
+              onClick={() => openRepoPicker('github')}
             >
               <Plus className="h-4 w-4" />
             </Button>
@@ -1976,14 +2171,9 @@ export default function WakeupApp() {
               <Button
                 variant="ghost"
                 size="xs"
-                onClick={() => {
-                  setSheetTab('projects');
-                  setEditingProject(null);
-                  setProjectFormOpen(true);
-                  setSheetOpen(true);
-                }}
+                onClick={() => openRepoPicker('github')}
               >
-                添加仓库
+                选择真实仓库
               </Button>
               <Button
                 variant="ghost"
@@ -2038,6 +2228,45 @@ export default function WakeupApp() {
             repoScope={repoScope}
             onRepoScopeChange={(scope) => void handleRepoScopeChange(scope)}
             isUnboundWorkspace={isUnboundWorkspaceBrowse}
+            workspaceSource={workspaceSource}
+            showQuickBindBar={!quickBindDismissed && !isUnsupportedAutoScope}
+            onDismissQuickBind={() => setQuickBindDismissed(true)}
+            onOpenRepoPicker={openRepoPicker}
+            inlineRepoPicker={
+              <RepoPickerContent
+                mode="inline"
+                tab={repoPickerTab}
+                onTabChange={setRepoPickerTab}
+                projects={projects}
+                ghAuth={ghAuth}
+                catalog={repoCatalog}
+                paneId={PANE_ID}
+                isConversationPane={isConversationPane}
+                paneWakeupOwners={paneWakeupOwners}
+                pickingFolder={pickingFolder}
+                folderPickSupported={repoCatalog.platform !== 'unsupported'}
+                hasLegacyWakeAgents={hasLegacyWakeAgents}
+                legacyWakeAgentIds={legacyWakeAgentIds}
+                onLoadGitHubRepos={handleLoadGitHubRepos}
+                onRefreshAuthAndLoad={handleRefreshAuthAndLoad}
+                onPickLocalFolder={handlePickLocalFolder}
+                onScanWorkspacePath={(p) => handleScanWorkspace(p)}
+                onConfirmSelection={handleConfirmRepoPick}
+                onOpenExternalUrl={(url) => {
+                  void openExternalUrl(url);
+                }}
+                onCopyText={copyTextSafe}
+                onOpenLegacyImport={() => {
+                  setSheetTab('projects');
+                  setLegacyOpenDefault(true);
+                  setSheetOpen(true);
+                }}
+                onRestoreDemo={async () => {
+                  await callAppTool('app_demo_action', { action: 'restore_demo' });
+                  showToast('已恢复示例数据');
+                }}
+              />
+            }
             paneId={PANE_ID}
             isConversationPane={isConversationPane}
             isDemoActive={isDemoActive}
@@ -2078,12 +2307,7 @@ export default function WakeupApp() {
             }
             onToggleMute={(s) => callAppTool('app_mark_session', { sessionKey: s.session_key, muted: !s.muted })}
             onScanWorkspace={() => handleScanWorkspace(undefined)}
-            onAddManualRepo={() => {
-              setSheetTab('projects');
-              setEditingProject(null);
-              setProjectFormOpen(true);
-              setSheetOpen(true);
-            }}
+            onAddManualRepo={() => openRepoPicker('github')}
             onOpenLegacyImport={() => {
               setSheetTab('projects');
               setLegacyOpenDefault(true);
@@ -2718,6 +2942,39 @@ export default function WakeupApp() {
             showToast('已清空日志');
           }}
           onCopyText={copyTextSafe}
+        />
+
+        <RepoPickerSheet
+          open={repoPickerOpen}
+          onOpenChange={setRepoPickerOpen}
+          tab={repoPickerTab}
+          onTabChange={setRepoPickerTab}
+          projects={projects}
+          ghAuth={ghAuth}
+          catalog={repoCatalog}
+          paneId={PANE_ID}
+          isConversationPane={isConversationPane}
+          paneWakeupOwners={paneWakeupOwners}
+          pickingFolder={pickingFolder}
+          folderPickSupported={repoCatalog.platform !== 'unsupported'}
+          hasLegacyWakeAgents={hasLegacyWakeAgents}
+          legacyWakeAgentIds={legacyWakeAgentIds}
+          onLoadGitHubRepos={handleLoadGitHubRepos}
+          onRefreshAuthAndLoad={handleRefreshAuthAndLoad}
+          onPickLocalFolder={handlePickLocalFolder}
+          onScanWorkspacePath={(p) => handleScanWorkspace(p)}
+          onConfirmSelection={handleConfirmRepoPick}
+          onOpenExternalUrl={(url) => {
+            void openExternalUrl(url);
+          }}
+          onCopyText={copyTextSafe}
+          onOpenAdvancedForm={() => {
+            setRepoPickerOpen(false);
+            setSheetTab('projects');
+            setEditingProject(null);
+            setProjectFormOpen(true);
+            setSheetOpen(true);
+          }}
         />
 
         {toastMsg && (

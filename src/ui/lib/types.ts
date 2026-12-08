@@ -264,6 +264,7 @@ export interface UiPayload {
   pendingPaneCounts?: Record<string, number>;
   pendingPaneWakeups?: PendingPaneWakeup[];
   paneScope?: PaneScopeResult;
+  savedProject?: ProjectConfig;
   seq?: number;
   triggerResult?: {
     triggered?: boolean;
@@ -307,6 +308,50 @@ export interface DiagnosticsPayload {
     metaKeys: string[];
     supportsRoots: boolean;
   };
+}
+
+export interface GitHubAccessibleRepo {
+  repo: string;
+  name: string;
+  owner: string;
+  description: string;
+  isPrivate: boolean;
+  archived: boolean;
+  pushedAt: string;
+  htmlUrl: string;
+  defaultBranch: string;
+  openIssuesCount: number;
+  permissions?: {
+    pull?: boolean;
+    push?: boolean;
+    admin?: boolean;
+  };
+  configuredProjectId?: string;
+  configuredWakeupEnabled?: boolean;
+  suggestedCwd?: string;
+}
+
+export interface RepoCatalogPayload {
+  ok: boolean;
+  authRequired?: boolean;
+  ghAuth?: GhAuthInfo | null;
+  repos: GitHubAccessibleRepo[];
+  total: number;
+  fromCache?: boolean;
+  fetchedAt?: number;
+  error?: string;
+  transient?: boolean;
+  rawError?: string;
+  platform?: string;
+}
+
+export interface PickFolderPayload {
+  ok: boolean;
+  supported: boolean;
+  cancelled: boolean;
+  reason?: string;
+  error?: string;
+  path: string;
 }
 
 export interface ImportPreviewPayload {

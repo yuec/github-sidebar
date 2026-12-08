@@ -114,7 +114,7 @@ export function SettingsSheet({
   onTogglePaneReceive,
   serverOutdated = false,
   serverVersion = null,
-  clientVersion = '1.6.15',
+  clientVersion = '1.6.16',
   sidecar,
   ghAuth,
   agentApi,
@@ -1221,6 +1221,12 @@ export function SettingsSheet({
                             <strong className="text-xs">
                               {p.alias} ({p.repo})
                             </strong>
+                            <Badge
+                              variant={p.wakeupEnabled === false ? 'outline' : 'secondary'}
+                              className="h-4 px-1.5 text-[10px]"
+                            >
+                              {p.wakeupEnabled === false ? '仅只读' : '可唤醒'}
+                            </Badge>
                             {currentWsIds.has(p.id) && (
                               <Badge variant="info" className="h-4 px-1.5 text-[10px]">
                                 当前仓库

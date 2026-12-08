@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -22,6 +24,7 @@ import { dispatchWakeupEvent, scheduleFailedWakeupRetry } from '../shared/dispat
 import {
   checkGhAuth,
   formatGhApiError,
+  listAccessibleGitHubRepos,
   postGitHubComment,
   resolveProjectIdentity,
   syncSessionDetail,
@@ -42,6 +45,7 @@ import { ensureWorkspaceProjectsRegistered, isSafeScanDir } from '../shared/work
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const execFileAsync = promisify(execFile);
 const PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
 const DIST_APP_HTML = path.join(PLUGIN_ROOT, 'dist', 'app.html');
 const APP_URI = 'ui://github-wakeup/app.html';
@@ -1807,15 +1811,20 @@ server.registerTool(
     description: 'Internal UI CRUD for project configuration.',
     inputSchema: {
       project: z.record(z.any()),
+      conversationId: z.string().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   },
-  async (args) => {
+  async (args = {}, extra = {}) => {
     const db = getDb();
     const { config, project } = upsertProjectConfig(args.project);
+    const finalConfig =
+      !args.project?.autoDetected && (!config.demoCleared || config.demoMode)
+        ? saveConfig({ demoMode: false, demoCleared: true })
+        : config;
     db.deleteDemoData();
     db.bumpSyncSeq();
-    const state = buildUiState(db, config);
+    const state = buildUiState(db, finalConfig, { extra, conversationId: args.conversationId });
     return {
       content: [{ type: 'text', text: `saved:${project.id}` }],
       structuredContent: {
@@ -1823,6 +1832,196 @@ server.registerTool(
         savedProject: project,
       },
     };
+  }
+);
+
+function collectLocalRepoPathMap(db, cfg) {
+  const map = new Map();
+  const recordRepoPath = (repoSlug, dirPath) => {
+    const cleanRepo = normalizeRepoSlug(repoSlug || '').toLowerCase();
+    const cleanDir = String(dirPath || '').trim();
+    if (!cleanRepo || !cleanDir || !isSafeScanDir(cleanDir)) return;
+    if (!fs.existsSync(cleanDir)) return;
+    map.set(cleanRepo, cleanDir);
+  };
+
+  try {
+    const rows = db.raw
+      .prepare(
+        "SELECT value_json FROM kv_state WHERE key LIKE 'workspace_context:%' ORDER BY updated_at DESC LIMIT 30"
+      )
+      .all();
+    for (const row of rows.reverse()) {
+      try {
+        const ctx = JSON.parse(row.value_json);
+        for (const r of ctx?.detectedRepos || []) {
+          recordRepoPath(r?.repo, r?.rootDir);
+        }
+      } catch {
+        // ignore malformed row
+      }
+    }
+  } catch {
+    // ignore kv scan failure
+  }
+
+  for (const key of ['last_detected_workspace_context', 'active_workspace_context']) {
+    const ctx = db.getKv(key, null);
+    for (const r of ctx?.detectedRepos || []) {
+      recordRepoPath(r?.repo, r?.rootDir);
+    }
+  }
+
+  for (const p of cfg?.projects || []) {
+    recordRepoPath(p?.repo, p?.cwd);
+  }
+  return map;
+}
+
+server.registerTool(
+  'app_list_github_repos',
+  {
+    title: 'App List Accessible GitHub Repositories',
+    description:
+      'Internal UI action triggered by explicit user authorization to list accessible GitHub repositories via local gh CLI.',
+    inputSchema: {
+      query: z.string().optional(),
+      limit: z.number().optional(),
+      force: z.boolean().optional(),
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  async (args = {}) => {
+    const db = getDb();
+    const cfg = loadConfig();
+    const ghAuth = await resolveGhAuthCached(db, { force: Boolean(args.force) });
+    if (!ghAuth?.ok) {
+      return {
+        content: [{ type: 'text', text: 'auth_required' }],
+        structuredContent: {
+          ok: false,
+          authRequired: true,
+          ghAuth,
+          repos: [],
+          total: 0,
+          platform: process.platform,
+        },
+      };
+    }
+
+    const res = await listAccessibleGitHubRepos(db, {
+      query: args.query || '',
+      limit: args.limit || 50,
+      force: Boolean(args.force),
+    });
+    const localPathMap = collectLocalRepoPathMap(db, cfg);
+    const byRepo = new Map();
+    for (const p of cfg.projects || []) {
+      const k = String(p.repo || '').toLowerCase();
+      if (k && !byRepo.has(k)) byRepo.set(k, p);
+    }
+    const enriched = (res.repos || []).map((r) => {
+      const existing = byRepo.get(r.repo.toLowerCase()) || null;
+      return {
+        ...r,
+        configuredProjectId: existing?.id || '',
+        configuredWakeupEnabled: existing ? existing.wakeupEnabled !== false : false,
+        suggestedCwd: existing?.cwd || localPathMap.get(r.repo.toLowerCase()) || '',
+      };
+    });
+
+    return {
+      content: [{ type: 'text', text: res.ok ? `repos:${enriched.length}` : 'error' }],
+      structuredContent: {
+        ...res,
+        repos: enriched,
+        authRequired: false,
+        ghAuth,
+        platform: process.platform,
+      },
+    };
+  }
+);
+
+server.registerTool(
+  'app_pick_local_folder',
+  {
+    title: 'App Pick Local Folder',
+    description:
+      'Internal UI action on macOS to open a read-only native folder chooser and return a safe selected path.',
+    inputSchema: {},
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  async () => {
+    if (process.platform !== 'darwin') {
+      return {
+        content: [{ type: 'text', text: 'unsupported_platform' }],
+        structuredContent: {
+          ok: false,
+          supported: false,
+          cancelled: false,
+          reason: 'unsupported_platform',
+          path: '',
+        },
+      };
+    }
+
+    try {
+      const res = await execFileAsync(
+        'osascript',
+        ['-e', 'POSIX path of (choose folder with prompt "选择包含 GitHub 仓库的本地文件夹")'],
+        { timeout: 60000 }
+      );
+      let picked = String(res?.stdout || '').trim();
+      if (picked.length > 1 && picked.endsWith('/')) {
+        picked = picked.replace(/\/+$/, '') || '/';
+      }
+      if (!picked || !isSafeScanDir(picked)) {
+        return {
+          content: [{ type: 'text', text: 'invalid_path' }],
+          structuredContent: {
+            ok: false,
+            supported: true,
+            cancelled: false,
+            reason: 'invalid_path',
+            path: '',
+          },
+        };
+      }
+      return {
+        content: [{ type: 'text', text: `picked:${picked}` }],
+        structuredContent: {
+          ok: true,
+          supported: true,
+          cancelled: false,
+          path: picked,
+        },
+      };
+    } catch (err) {
+      const detail = [err?.stderr, err?.message].filter(Boolean).join('\n');
+      if (/-128\b|User canceled/i.test(detail)) {
+        return {
+          content: [{ type: 'text', text: 'cancelled' }],
+          structuredContent: {
+            ok: false,
+            supported: true,
+            cancelled: true,
+            path: '',
+          },
+        };
+      }
+      return {
+        content: [{ type: 'text', text: 'dialog_failed' }],
+        structuredContent: {
+          ok: false,
+          supported: true,
+          cancelled: false,
+          reason: 'dialog_failed',
+          error: detail.slice(0, 200),
+          path: '',
+        },
+      };
+    }
   }
 );
 

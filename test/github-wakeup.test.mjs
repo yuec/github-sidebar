@@ -5001,3 +5001,382 @@ test('empty SessionStart never hijacks active workspace and explicit conversatio
     fs.rmSync(tmpBgRepo, { recursive: true, force: true });
   }
 });
+
+test('3-in-1 repo picker: URL normalization, ETag user/repos listing, app_list_github_repos/app_pick_local_folder, and UI checks', async () => {
+  const tmpData = makeTempDir('gw-picker-data-');
+  const tmpBin = makeTempDir('gw-picker-bin-');
+  const tmpSuggestedDir = makeTempDir('gw-picker-repo-');
+  fs.chmodSync(tmpBin, 0o755);
+
+  const fakeGhPath = path.join(tmpBin, 'gh');
+  fs.writeFileSync(
+    fakeGhPath,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const mode = process.env.GW_TEST_GH_MODE || 'unauth';
+if (args[0] === 'auth' && args[1] === 'status') {
+  if (mode === 'unauth') {
+    process.stderr.write('You are not logged into any GitHub hosts.\\n');
+    process.exit(1);
+  }
+  process.stdout.write('github.com\\n  Logged in to github.com account alice (keyring)\\n  - Active account: true\\n');
+  process.exit(0);
+}
+if (args[0] === 'api') {
+  if (mode === 'unauth') {
+    process.stderr.write('HTTP 401: Requires authentication\\n');
+    process.exit(1);
+  }
+  const body = JSON.stringify([
+    {
+      full_name: 'acme/one',
+      name: 'one',
+      owner: { login: 'acme' },
+      description: 'Repo One',
+      private: false,
+      archived: false,
+      pushed_at: '2026-12-08T10:00:00Z',
+      html_url: 'https://github.com/acme/one',
+      default_branch: 'main',
+      open_issues_count: 3,
+      permissions: { pull: true, push: true, admin: true },
+    },
+    {
+      full_name: 'octo/private-app',
+      name: 'private-app',
+      owner: { login: 'octo' },
+      description: 'Private App Repo',
+      private: true,
+      archived: false,
+      pushed_at: '2026-12-08T12:00:00Z',
+      html_url: 'https://github.com/octo/private-app',
+      default_branch: 'main',
+      open_issues_count: 1,
+      permissions: { pull: true, push: false, admin: false },
+    },
+  ]);
+  process.stdout.write('HTTP/2.0 200 OK\\r\\netag: "gh-repos-1"\\r\\n\\r\\n' + body);
+  process.exit(0);
+}
+process.exit(1);
+`,
+    { mode: 0o755 }
+  );
+  fs.chmodSync(fakeGhPath, 0o755);
+
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { saveConfig, upsertProjectConfig } = await import('../src/shared/config.mjs');
+  const { parseGitHubRepoInput, listAccessibleGitHubRepos } = await import(
+    '../src/shared/github-client.mjs'
+  );
+
+  // 1. parseGitHubRepoInput unit checks
+  assert.equal(parseGitHubRepoInput('octo/alpha'), 'octo/alpha');
+  assert.equal(parseGitHubRepoInput('https://github.com/octo/alpha.git'), 'octo/alpha');
+  assert.equal(parseGitHubRepoInput('http://github.com/octo/private-app/issues/42'), 'octo/private-app');
+  assert.equal(parseGitHubRepoInput('git@github.com:acme/one.git'), 'acme/one');
+  assert.equal(parseGitHubRepoInput('ssh://git@github.com/acme/two.git'), 'acme/two');
+  assert.equal(parseGitHubRepoInput('github.com/octo/alpha'), 'octo/alpha');
+  assert.equal(parseGitHubRepoInput('https://gitlab.com/octo/alpha'), '');
+  assert.equal(parseGitHubRepoInput('gitee.com/octo/alpha'), '');
+  assert.equal(parseGitHubRepoInput('git@gitlab.com:octo/alpha.git'), '');
+  assert.equal(parseGitHubRepoInput('invalid repo/name'), '');
+  assert.equal(parseGitHubRepoInput('just-one-word'), '');
+
+  let db = openDatabase();
+  let childUnauth = null;
+  let childAuth = null;
+
+  try {
+    // 2. listAccessibleGitHubRepos with mocked fetchFn (mapping, sorting, filter, 304, HTTP error)
+    let callIdx = 0;
+    const sampleItems = [
+      {
+        full_name: 'octo/archived-old',
+        name: 'archived-old',
+        owner: { login: 'octo' },
+        description: 'Old archived project',
+        private: false,
+        archived: true,
+        pushed_at: '2026-12-08T15:00:00Z',
+        html_url: 'https://github.com/octo/archived-old',
+        default_branch: 'main',
+        open_issues_count: 0,
+        permissions: { pull: true, push: false, admin: false },
+      },
+      {
+        full_name: 'octo/alpha',
+        name: 'alpha',
+        owner: { login: 'octo' },
+        description: 'Active alpha toolkit',
+        private: false,
+        archived: false,
+        pushed_at: '2026-12-07T08:00:00Z',
+        html_url: 'https://github.com/octo/alpha',
+        default_branch: 'main',
+        open_issues_count: 5,
+        permissions: { pull: true, push: true, admin: false },
+      },
+      {
+        full_name: 'octo/private-app',
+        name: 'private-app',
+        owner: { login: 'octo' },
+        description: 'Private flagship app',
+        private: true,
+        archived: false,
+        pushed_at: '2026-12-08T09:00:00Z',
+        html_url: 'https://github.com/octo/private-app',
+        default_branch: 'main',
+        open_issues_count: 2,
+        permissions: { pull: true, push: true, admin: true },
+      },
+    ];
+    const mockFetch = async (_url, init) => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ etag: '"etag-list-1"' }),
+          text: async () => JSON.stringify(sampleItems),
+        };
+      }
+      if (callIdx === 2) {
+        assert.equal(init.headers['If-None-Match'], '"etag-list-1"');
+        return {
+          ok: false,
+          status: 304,
+          headers: new Headers({ etag: '"etag-list-1"' }),
+          text: async () => '',
+        };
+      }
+      if (callIdx === 3) {
+        return {
+          ok: false,
+          status: 401,
+          headers: new Headers(),
+          text: async () => JSON.stringify({ message: 'Bad credentials' }),
+        };
+      }
+      return {
+        ok: false,
+        status: 500,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ message: 'Internal Error' }),
+      };
+    };
+
+    const listRes1 = await listAccessibleGitHubRepos(db, {
+      fetchFn: mockFetch,
+      token: 'tok-test',
+    });
+    assert.equal(listRes1.ok, true);
+    assert.equal(listRes1.fromCache, false);
+    // Non-archived newest pushed first, archived sorted last
+    assert.deepEqual(
+      listRes1.repos.map((r) => r.repo),
+      ['octo/private-app', 'octo/alpha', 'octo/archived-old']
+    );
+    assert.equal(listRes1.repos[0].isPrivate, true);
+    assert.equal(listRes1.repos[2].archived, true);
+
+    const listRes304 = await listAccessibleGitHubRepos(db, {
+      query: 'flagship',
+      fetchFn: mockFetch,
+      token: 'tok-test',
+    });
+    assert.equal(listRes304.ok, true);
+    assert.equal(listRes304.fromCache, true);
+    assert.deepEqual(
+      listRes304.repos.map((r) => r.repo),
+      ['octo/private-app']
+    );
+
+    const err401 = await listAccessibleGitHubRepos(db, {
+      force: true,
+      fetchFn: mockFetch,
+      token: 'tok-bad',
+    });
+    assert.equal(err401.ok, false);
+    assert.ok(err401.error.includes('401') || err401.error.includes('Bad credentials'));
+
+    const err500 = await listAccessibleGitHubRepos(db, {
+      force: true,
+      fetchFn: mockFetch,
+      token: 'tok-err',
+    });
+    assert.equal(err500.ok, false);
+    assert.ok(err500.error.includes('500') || err500.error.includes('Internal Error'));
+
+    // 3. Seed config + local detected path map for MCP stdio tests
+    saveConfig({
+      demoMode: true,
+      demoCleared: false,
+      wakeupEnabled: true,
+      notifyDesktop: true,
+      defaultPollIntervalSec: 30,
+    });
+    upsertProjectConfig(
+      {
+        id: 'acme-one',
+        repo: 'acme/one',
+        alias: 'one',
+        agentId: 'alice',
+        routeMode: 'active-pane',
+        enabled: true,
+        wakeupEnabled: true,
+      },
+      { preserveDemoOnAuto: true }
+    );
+    db.setKv('workspace_context:conv-pick', {
+      conversationId: 'conv-pick',
+      workspacePaths: [tmpSuggestedDir],
+      detectedRepos: [{ repo: 'octo/private-app', rootDir: tmpSuggestedDir, alias: 'private-app' }],
+      unsupportedRepos: [],
+      projectIds: [],
+      updatedAt: Date.now(),
+    });
+    db.close();
+    db = null;
+
+    const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+    const spawnMcpWithGh = async (ghMode) => {
+      const child = spawn(process.execPath, [serverPath], {
+        env: {
+          ...process.env,
+          GITHUB_WAKEUP_DATA_DIR: tmpData,
+          PATH: `${tmpBin}:${process.env.PATH || ''}`,
+          GITHUB_TOKEN: '',
+          GW_TEST_GH_MODE: ghMode,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const rpc = createJsonRpcClient(child);
+      await rpc.request('initialize', {
+        protocolVersion: '2025-06-18',
+        capabilities: {
+          extensions: {
+            'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+          },
+        },
+        clientInfo: { name: `gw-picker-${ghMode}`, version: '1.0.0' },
+      });
+      rpc.notify('notifications/initialized', {});
+      return { child, rpc };
+    };
+
+    // Unauthenticated MCP server check
+    const sUnauth = await spawnMcpWithGh('unauth');
+    childUnauth = sUnauth.child;
+    const toolsList = await sUnauth.rpc.request('tools/list', {});
+    const expectedModelTools = [
+      'open_github_wakeup',
+      'gh_wakeup_list_projects',
+      'gh_wakeup_upsert_project',
+      'gh_wakeup_remove_project',
+      'gh_wakeup_list_sessions',
+      'gh_wakeup_read_session',
+      'gh_wakeup_mark_session',
+      'gh_wakeup_reply',
+      'gh_wakeup_sync_now',
+      'gh_wakeup_trigger_issue',
+      'gh_wakeup_status',
+      'gh_wakeup_workflow_template',
+      'gh_wakeup_update_config',
+    ];
+    for (const name of expectedModelTools) {
+      assert.ok(toolsList.tools.some((t) => t.name === name), `Tool ${name} missing`);
+    }
+    const modelVisibleTools = toolsList.tools.filter((t) => !t._meta?.ui?.visibility?.includes('app'));
+    assert.equal(modelVisibleTools.length, 13);
+
+    const listToolDef = toolsList.tools.find((t) => t.name === 'app_list_github_repos');
+    const pickToolDef = toolsList.tools.find((t) => t.name === 'app_pick_local_folder');
+    assert.deepEqual(listToolDef?._meta?.ui?.visibility, ['app']);
+    assert.deepEqual(pickToolDef?._meta?.ui?.visibility, ['app']);
+
+    const unauthCatalog = await sUnauth.rpc.request('tools/call', {
+      name: 'app_list_github_repos',
+      arguments: { force: true },
+    });
+    assert.equal(unauthCatalog.structuredContent.ok, false);
+    assert.equal(unauthCatalog.structuredContent.authRequired, true);
+
+    childUnauth.kill('SIGTERM');
+    await new Promise((resolve) => childUnauth.once('exit', resolve));
+    childUnauth = null;
+
+    // Authenticated MCP server check
+    const sAuth = await spawnMcpWithGh('ok');
+    childAuth = sAuth.child;
+
+    const authCatalog = await sAuth.rpc.request('tools/call', {
+      name: 'app_list_github_repos',
+      arguments: { force: true },
+    });
+    assert.equal(authCatalog.structuredContent.ok, true);
+    assert.equal(authCatalog.structuredContent.authRequired, false);
+    assert.equal(authCatalog.structuredContent.ghAuth?.userLogin, 'alice');
+    const acmeItem = authCatalog.structuredContent.repos.find((r) => r.repo === 'acme/one');
+    const octoItem = authCatalog.structuredContent.repos.find((r) => r.repo === 'octo/private-app');
+    assert.equal(acmeItem?.configuredProjectId, 'acme-one');
+    assert.equal(octoItem?.suggestedCwd, tmpSuggestedDir);
+
+    const upRes = await sAuth.rpc.request('tools/call', {
+      name: 'app_upsert_project',
+      arguments: {
+        project: {
+          repo: 'octo/private-app',
+          alias: 'private-app',
+          wakeupEnabled: false,
+          routeMode: 'active-pane',
+        },
+        conversationId: 'conv-pick',
+      },
+    });
+    assert.equal(upRes.structuredContent.savedProject?.repo, 'octo/private-app');
+    assert.equal(upRes.structuredContent.savedProject?.wakeupEnabled, false);
+    assert.equal(upRes.structuredContent.config?.demoMode, false);
+    assert.equal(upRes.structuredContent.config?.demoCleared, true);
+
+    // 4. UI source & dist/app.html checks
+    const pickerSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'repo-picker.tsx'),
+      'utf8'
+    );
+    const sidebarSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'session-sidebar.tsx'),
+      'utf8'
+    );
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+
+    assert.ok(pickerSrc.includes('授权读取仓库列表'));
+    assert.ok(pickerSrc.includes('创建单仓 PAT'));
+    assert.ok(pickerSrc.includes('parseGitHubRepoInputClient'));
+    assert.ok(!pickerSrc.includes('innerHTML'));
+    assert.ok(!pickerSrc.includes('dangerouslySetInnerHTML'));
+    assert.ok(!pickerSrc.includes('\u00b7'));
+    assert.ok(sidebarSrc.includes('gw-quick-bind-bar'));
+    assert.ok(!sidebarSrc.includes('\u00b7'));
+    assert.ok(distHtml.includes('gw-quick-bind-bar'));
+    assert.ok(distHtml.includes('gw-authorize-repo-list-btn'));
+    assert.ok(distHtml.includes('gw-confirm-repo-pick-btn'));
+    assert.ok(distHtml.includes('gw-pick-local-folder-btn'));
+    assert.ok(!distHtml.includes('\u00b7'));
+  } finally {
+    if (db) db.close();
+    if (childUnauth && !childUnauth.killed) {
+      childUnauth.kill('SIGTERM');
+      await new Promise((resolve) => childUnauth.once('exit', resolve));
+    }
+    if (childAuth && !childAuth.killed) {
+      childAuth.kill('SIGTERM');
+      await new Promise((resolve) => childAuth.once('exit', resolve));
+    }
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpBin, { recursive: true, force: true });
+    fs.rmSync(tmpSuggestedDir, { recursive: true, force: true });
+  }
+});
