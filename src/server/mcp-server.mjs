@@ -132,7 +132,7 @@ function normalizeUiScope(raw) {
   return value;
 }
 
-function resolveSavedRepoScope(db, cfg, { activeWorkspace = null, extra = null, conversationId = '' } = {}) {
+function resolveSavedRepoScope(db, cfg, { extra = null, conversationId = '' } = {}) {
   const realProjects = Array.isArray(cfg?.projects) ? cfg.projects : [];
   const isValidScope = (scope) =>
     scope === 'auto' || scope === 'all' || realProjects.some((p) => p.id === scope);
@@ -141,17 +141,6 @@ function resolveSavedRepoScope(db, cfg, { activeWorkspace = null, extra = null, 
     const convScope = normalizeUiScope(db.getKv(`pane_ui_scope:${callConvId}`, ''));
     if (convScope && isValidScope(convScope)) {
       return convScope;
-    }
-  }
-  const hasDetectedRepo = Boolean(activeWorkspace?.detectedRepos?.length);
-  const hasExplicitUnsupported = Boolean(
-    (activeWorkspace?.workspacePaths?.length || 0) > 0 ||
-      (activeWorkspace?.unsupportedRepos?.length || 0) > 0
-  );
-  if (!hasDetectedRepo && !hasExplicitUnsupported) {
-    const fallback = normalizeUiScope(db.getKv('last_manual_repo_scope', ''));
-    if (fallback && isValidScope(fallback)) {
-      return fallback;
     }
   }
   return '';
@@ -172,15 +161,21 @@ function resolveWorkspaceContext(db, extra, conversationId = '') {
   };
 }
 
-function getEffectiveProjects(db, cfg, activeWorkspaceOverride = undefined) {
+function getEffectiveProjects(
+  db,
+  cfg,
+  activeWorkspaceOverride = undefined,
+  { workspaceSource = 'global_active' } = {}
+) {
   const real = Array.isArray(cfg.projects) ? cfg.projects : [];
   const rawList = real.length > 0 ? real : cfg.demoMode && !cfg.demoCleared ? getDemoProjects() : [];
   const activeWorkspace =
     activeWorkspaceOverride !== undefined
       ? activeWorkspaceOverride
       : db.getKv('active_workspace_context', null);
+  const isExactConv = workspaceSource === 'conversation';
   const currentIds = new Set(
-    Array.isArray(activeWorkspace?.projectIds) ? activeWorkspace.projectIds : []
+    isExactConv && Array.isArray(activeWorkspace?.projectIds) ? activeWorkspace.projectIds : []
   );
   const cachedAuth = db.getKv('gh_auth_cache', null);
   const mapped = rawList.map((p) => {
@@ -339,28 +334,41 @@ function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null, 
     extra,
     conversationId
   );
-  const savedRepoScope = resolveSavedRepoScope(db, cfg, { activeWorkspace, extra, conversationId });
-  const projects = getEffectiveProjects(db, cfg, activeWorkspace);
+  const savedRepoScope = resolveSavedRepoScope(db, cfg, { extra, conversationId });
+  const projects = getEffectiveProjects(db, cfg, activeWorkspace, { workspaceSource });
   const cachedAuth = db.getKv('gh_auth_cache', null);
   const rawSessions = db.listSessions({ limit: 300 });
   const sessions = db.annotateSessionsRelation(rawSessions, projects, {
     ghLogin: cachedAuth?.userLogin || '',
     defaultAgentId: cfg?.defaultAgentId || '',
   });
-  let activeView = db.getActiveView();
-
-  if (!activeView?.sessionKey || !sessions.some((s) => s.session_key === activeView.sessionKey)) {
-    const first = sessions.find((s) => s.related_to_me !== false) || sessions[0] || null;
-    activeView = first
-      ? db.setActiveView(first.project_id, first.session_key)
-      : { projectId: projects[0]?.id || null, sessionKey: null, updatedAt: Date.now() };
-  }
-
   const cleanPane = String(paneId || '').trim();
   const lockedPid = String(projectId || '').trim();
+  let activeView = null;
 
   if (cleanPane) {
+    const candidates = lockedPid ? sessions.filter((s) => s.project_id === lockedPid) : sessions;
+    const savedPaneView = db.getKv(`pane_active_view:${cleanPane}`, null);
+    if (
+      savedPaneView?.sessionKey &&
+      candidates.some((s) => s.session_key === savedPaneView.sessionKey)
+    ) {
+      activeView = savedPaneView;
+    } else {
+      const first = candidates.find((s) => s.related_to_me !== false) || candidates[0] || null;
+      activeView = first
+        ? { projectId: first.project_id, sessionKey: first.session_key, updatedAt: Date.now() }
+        : { projectId: lockedPid || projects[0]?.id || null, sessionKey: null, updatedAt: Date.now() };
+    }
     db.touchPaneSession(cleanPane, activeView.sessionKey || '');
+  } else {
+    activeView = db.getActiveView();
+    if (!activeView?.sessionKey || !sessions.some((s) => s.session_key === activeView.sessionKey)) {
+      const first = sessions.find((s) => s.related_to_me !== false) || sessions[0] || null;
+      activeView = first
+        ? db.setActiveView(first.project_id, first.session_key)
+        : { projectId: projects[0]?.id || null, sessionKey: null, updatedAt: Date.now() };
+    }
   }
 
   const rawActiveSession = activeView.sessionKey ? db.getSession(activeView.sessionKey) : null;
@@ -399,6 +407,7 @@ function buildUiState(db, cfg, { paneId = null, projectId = null, extra = null, 
     projects,
     sessions: sessions.map(compactSessionListItem),
     activeView,
+    viewPaneId: cleanPane,
     activeSession,
     timeline,
     sidecar: getSidecarHealth(db, cfg),
@@ -1493,10 +1502,11 @@ server.registerTool(
       sessionKey: z.string(),
       refresh: z.boolean().optional(),
       paneId: z.string().optional(),
+      conversationId: z.string().optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   },
-  async (args) => {
+  async (args = {}, extra = {}) => {
     const db = getDb();
     const cfg = loadConfig();
     let session = db.getSession(args.sessionKey);
@@ -1507,10 +1517,17 @@ server.registerTool(
       };
     }
 
-    db.setActiveView(session.project_id, session.session_key);
+    const cleanPane = String(args.paneId || '').trim();
     db.updateSessionFlags(session.session_key, { unread_count: 0 });
-    if (args.paneId) {
-      db.touchPaneSession(args.paneId, session.session_key);
+    if (cleanPane) {
+      db.setKv(`pane_active_view:${cleanPane}`, {
+        projectId: session.project_id,
+        sessionKey: session.session_key,
+        updatedAt: Date.now(),
+      });
+      db.touchPaneSession(cleanPane, session.session_key);
+    } else {
+      db.setActiveView(session.project_id, session.session_key);
     }
 
     let syncWarning = '';
@@ -1541,7 +1558,12 @@ server.registerTool(
       }
     }
 
-    const state = buildUiState(db, cfg, { paneId: args.paneId || null });
+    const state = buildUiState(db, cfg, {
+      paneId: cleanPane || null,
+      projectId: session.project_id,
+      extra,
+      conversationId: args.conversationId,
+    });
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {

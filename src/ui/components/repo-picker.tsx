@@ -104,7 +104,7 @@ export function parseGitHubRepoInputClient(raw = ''): string {
 }
 
 export interface RepoPickerProps {
-  mode: 'inline' | 'sheet';
+  mode: 'inline' | 'sheet' | 'gate';
   tab: RepoPickerTab;
   onTabChange: (tab: RepoPickerTab) => void;
   projects: ProjectConfig[];
@@ -127,6 +127,7 @@ export interface RepoPickerProps {
   onOpenLegacyImport?: () => void;
   onRestoreDemo?: () => Promise<void>;
   onOpenAdvancedForm?: () => void;
+  onBrowseAll?: () => void;
 }
 
 export function RepoPickerContent({
@@ -153,6 +154,7 @@ export function RepoPickerContent({
   onOpenLegacyImport,
   onRestoreDemo,
   onOpenAdvancedForm,
+  onBrowseAll,
 }: RepoPickerProps) {
   const realProjects = React.useMemo(() => projects.filter((p) => !p.isDemo), [projects]);
   const [searchText, setSearchText] = React.useState('');
@@ -302,16 +304,90 @@ export function RepoPickerContent({
   }, [accessMode, isConversationPane, selectedProject]);
 
   return (
-    <div className={cn('space-y-3', mode === 'inline' && 'm-1.5 rounded-xl border bg-background p-3.5')}>
-      {mode === 'inline' && (
+    <div
+      className={cn(
+        'space-y-3',
+        mode === 'inline' && 'm-1.5 rounded-xl border bg-background p-3.5',
+        mode === 'gate' && 'rounded-xl border bg-background p-4 shadow-sm'
+      )}
+    >
+      {(mode === 'inline' || mode === 'gate') && (
         <div className="space-y-1">
-          <div className="flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
+          <div className="flex items-center gap-1.5 text-[13.5px] font-semibold text-foreground">
             <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-            <span>选择要查看与授权的 GitHub 仓库</span>
+            <span>
+              {mode === 'gate' ? '为当前会话选择 GitHub 仓库' : '选择要查看与授权的 GitHub 仓库'}
+            </span>
           </div>
           <p className="text-[11.5px] leading-relaxed text-muted-foreground">
-            未关联到当前本地仓库。你可以只授权查看指定仓库，首次同步仅建基线，不触发历史唤醒。
+            {mode === 'gate'
+              ? '不同会话的侧栏视图与唤醒相互独立。请先选择或授权本会话对应的仓库，确认后才会加载其 Issue / PR。'
+              : '未关联到当前本地仓库。你可以只授权查看指定仓库，首次同步仅建基线，不触发历史唤醒。'}
           </p>
+        </div>
+      )}
+
+      {mode === 'gate' && realProjects.length > 0 && (
+        <div className="space-y-1.5 rounded-lg border bg-muted/20 p-2.5">
+          <div className="text-[11px] font-medium text-muted-foreground">
+            已授权仓库（点选即用）
+          </div>
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+            {realProjects.map((p) => {
+              const isSelected =
+                selectedProject?.id === p.id ||
+                selectedRepo.toLowerCase() === p.repo.toLowerCase();
+              const owner = paneWakeupOwners[p.id];
+              const ownedHere = Boolean(owner && paneId && owner.paneId === paneId);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => handleSelectConfiguredProject(p)}
+                  className={cn(
+                    'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors',
+                    isSelected
+                      ? 'border-primary/70 bg-primary/8'
+                      : 'bg-background hover:bg-muted/50'
+                  )}
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="truncate text-xs font-medium text-foreground">
+                      {p.alias || p.repo}
+                    </div>
+                    <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                      {p.repo}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                        {p.wakeupEnabled === false ? '仅只读' : '可唤醒'}
+                      </Badge>
+                      {ownedHere && (
+                        <Badge variant="info" className="h-4 px-1 text-[10px]">
+                          本窗格接收中
+                        </Badge>
+                      )}
+                      {owner && !ownedHere && (
+                        <Badge variant="warning" className="h-4 px-1 text-[10px]">
+                          其他窗格接收中
+                        </Badge>
+                      )}
+                    </div>
+                  </div>
+                  <span
+                    className={cn(
+                      'flex h-4 w-4 shrink-0 items-center justify-center rounded-full border',
+                      isSelected
+                        ? 'border-primary bg-primary text-primary-foreground'
+                        : 'border-muted-foreground/40'
+                    )}
+                  >
+                    {isSelected && <Check className="h-2.5 w-2.5" />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -654,7 +730,7 @@ export function RepoPickerContent({
               </Button>
             </div>
           </div>
-          {mode === 'inline' && (
+          {(mode === 'inline' || (mode === 'gate' && realProjects.length === 0)) && (
             <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs">
               {hasLegacyWakeAgents && onOpenLegacyImport && (
                 <Button type="button" variant="ghost" size="xs" onClick={onOpenLegacyImport}>
@@ -809,19 +885,34 @@ export function RepoPickerContent({
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              {mode === 'inline' && hasLegacyWakeAgents && onOpenLegacyImport && (
-                <Button type="button" variant="ghost" size="xs" onClick={onOpenLegacyImport}>
-                  导入旧配置 ({legacyWakeAgentIds.join(', ')})
-                </Button>
-              )}
-              {mode === 'inline' && onRestoreDemo && (
+              {(mode === 'inline' || (mode === 'gate' && realProjects.length === 0)) &&
+                hasLegacyWakeAgents &&
+                onOpenLegacyImport && (
+                  <Button type="button" variant="ghost" size="xs" onClick={onOpenLegacyImport}>
+                    导入旧配置 ({legacyWakeAgentIds.join(', ')})
+                  </Button>
+                )}
+              {(mode === 'inline' || (mode === 'gate' && realProjects.length === 0)) &&
+                onRestoreDemo && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => void onRestoreDemo()}
+                  >
+                    查看示例 (Demo)
+                  </Button>
+                )}
+              {mode === 'gate' && realProjects.length > 0 && onBrowseAll && (
                 <Button
+                  id="gw-gate-browse-all-btn"
                   type="button"
                   variant="ghost"
                   size="xs"
-                  onClick={() => void onRestoreDemo()}
+                  className="text-muted-foreground"
+                  onClick={onBrowseAll}
                 >
-                  查看示例 (Demo)
+                  先浏览全部已接入仓库 ({realProjects.length})
                 </Button>
               )}
               {mode === 'sheet' && onOpenAdvancedForm && (

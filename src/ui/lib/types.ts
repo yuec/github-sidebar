@@ -254,6 +254,7 @@ export interface UiPayload {
   projects?: ProjectConfig[];
   sessions?: SessionItem[];
   activeView?: { projectId: string | null; sessionKey: string | null };
+  viewPaneId?: string;
   activeSession?: SessionItem | null;
   timeline?: TimelineEvent[];
   sidecar?: SidecarHealth;

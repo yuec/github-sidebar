@@ -270,11 +270,13 @@ export function SessionSidebar({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="auto">
-                {hasCurrent
-                  ? `自动跟随: ${currentProject?.alias || currentProject?.repo}`
-                  : isUnboundWorkspace
-                    ? '自动跟随（未绑定，浏览全部）'
-                    : '自动跟随（当前无绑定）'}
+                {workspaceSource !== 'conversation'
+                  ? '重新选择当前会话仓库...'
+                  : hasCurrent
+                    ? `自动跟随: ${currentProject?.alias || currentProject?.repo}`
+                    : isUnboundWorkspace
+                      ? '自动跟随（未绑定，浏览全部）'
+                      : '自动跟随（当前无绑定）'}
               </SelectItem>
               {projects.map((p) => (
                 <SelectItem key={p.id} value={p.id}>

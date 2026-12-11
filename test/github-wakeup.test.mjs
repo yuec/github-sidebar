@@ -4608,7 +4608,11 @@ test('unbound workspace stays browse-only without blocking banner and persists m
       arguments: { paneId: 'pane-u2-restarted', refreshAuth: false },
       _meta: { conversationId: 'conv-unbound-2' },
     });
-    assert.equal(restartUnbound2.structuredContent.savedRepoScope, 'acme-one');
+    assert.equal(
+      restartUnbound2.structuredContent.savedRepoScope,
+      '',
+      'Different unbound chat must not inherit another conversation repo scope'
+    );
     assert.deepEqual(restartUnbound2.structuredContent.paneWakeupOwners, {});
 
     const restartBound = await s2.rpc.request('tools/call', {
@@ -5378,5 +5382,174 @@ process.exit(1);
     fs.rmSync(tmpData, { recursive: true, force: true });
     fs.rmSync(tmpBin, { recursive: true, force: true });
     fs.rmSync(tmpSuggestedDir, { recursive: true, force: true });
+  }
+});
+
+test('strict per-pane isolation: global_active hides isCurrentWorkspace & savedRepoScope, activeView isolates per paneId, and initial repo gate markers exist', async () => {
+  const tmpData = makeTempDir('gw-pane-isolation-');
+  process.env.GITHUB_WAKEUP_DATA_DIR = tmpData;
+  const { openDatabase } = await import('../src/shared/db.mjs');
+  const { saveConfig, upsertProjectConfig } = await import('../src/shared/config.mjs');
+
+  saveConfig({
+    demoMode: false,
+    demoCleared: true,
+    wakeupEnabled: true,
+    notifyDesktop: true,
+    defaultPollIntervalSec: 30,
+  });
+  upsertProjectConfig({
+    id: 'acme-one',
+    repo: 'acme/one',
+    alias: 'one',
+    agentId: 'alice',
+    routeMode: 'active-pane',
+    enabled: true,
+    wakeupEnabled: true,
+  });
+  upsertProjectConfig({
+    id: 'acme-two',
+    repo: 'acme/two',
+    alias: 'two',
+    agentId: 'bob',
+    routeMode: 'active-pane',
+    enabled: true,
+    wakeupEnabled: true,
+  });
+
+  let db = openDatabase();
+  const now = Date.now();
+  db.upsertSessions([
+    {
+      session_key: 'acme/one#1',
+      project_id: 'acme-one',
+      repo: 'acme/one',
+      number: 1,
+      kind: 'issue',
+      title: 'Issue 1 in acme/one',
+      state: 'open',
+      last_event_at: now,
+    },
+    {
+      session_key: 'acme/two#2',
+      project_id: 'acme-two',
+      repo: 'acme/two',
+      number: 2,
+      kind: 'issue',
+      title: 'Issue 2 in acme/two',
+      state: 'open',
+      last_event_at: now - 1000,
+    },
+  ]);
+
+  const wsConvA = {
+    conversationId: 'conv-a',
+    workspacePaths: ['/tmp/acme-one'],
+    detectedRepos: [{ repo: 'acme/one', rootDir: '/tmp/acme-one', alias: 'one' }],
+    unsupportedRepos: [],
+    projectIds: ['acme-one'],
+    updatedAt: now,
+  };
+  db.setKv('workspace_context:conv-a', wsConvA);
+  db.setKv('active_workspace_context', wsConvA);
+  db.setKv('last_manual_repo_scope', 'acme-one');
+  db.close();
+  db = null;
+
+  const serverPath = path.join(PLUGIN_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const mcpChild = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, GITHUB_WAKEUP_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rpc = createJsonRpcClient(mcpChild);
+
+  try {
+    await rpc.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+      clientInfo: { name: 'gw-pane-isolation-test', version: '1.0.0' },
+    });
+    rpc.notify('notifications/initialized', {});
+
+    const bootAnon = await rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-anon', refreshAuth: false },
+    });
+    assert.equal(bootAnon.structuredContent.workspaceSource, 'global_active');
+    assert.equal(bootAnon.structuredContent.savedRepoScope, '');
+    assert.ok(
+      bootAnon.structuredContent.projects.every((p) => p.isCurrentWorkspace === false),
+      'Anonymous global_active panes must not label any project as current'
+    );
+
+    const bootConvA = await rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-conv-a', refreshAuth: false, conversationId: 'conv-a' },
+    });
+    assert.equal(bootConvA.structuredContent.workspaceSource, 'conversation');
+    assert.equal(
+      bootConvA.structuredContent.projects.find((p) => p.id === 'acme-one')?.isCurrentWorkspace,
+      true
+    );
+    assert.equal(
+      bootConvA.structuredContent.projects.find((p) => p.id === 'acme-two')?.isCurrentWorkspace,
+      false
+    );
+
+    const selA = await rpc.request('tools/call', {
+      name: 'app_select_session',
+      arguments: { sessionKey: 'acme/one#1', paneId: 'pane-A' },
+    });
+    assert.equal(selA.structuredContent.viewPaneId, 'pane-A');
+    assert.equal(selA.structuredContent.activeSession?.session_key, 'acme/one#1');
+
+    const selB = await rpc.request('tools/call', {
+      name: 'app_select_session',
+      arguments: { sessionKey: 'acme/two#2', paneId: 'pane-B' },
+    });
+    assert.equal(selB.structuredContent.viewPaneId, 'pane-B');
+    assert.equal(selB.structuredContent.activeSession?.session_key, 'acme/two#2');
+
+    const bootPaneA = await rpc.request('tools/call', {
+      name: 'app_bootstrap',
+      arguments: { paneId: 'pane-A', projectId: 'acme-one', refreshAuth: false },
+    });
+    assert.equal(bootPaneA.structuredContent.viewPaneId, 'pane-A');
+    assert.equal(bootPaneA.structuredContent.activeSession?.session_key, 'acme/one#1');
+
+    const pollPaneB = await rpc.request('tools/call', {
+      name: 'app_poll_updates',
+      arguments: { paneId: 'pane-B', projectId: 'acme-two', lastSeq: -1 },
+    });
+    assert.equal(pollPaneB.structuredContent.viewPaneId, 'pane-B');
+    assert.equal(pollPaneB.structuredContent.activeSession?.session_key, 'acme/two#2');
+
+    // UI source & bundle checks
+    const appSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'src', 'ui', 'App.tsx'), 'utf8');
+    const pickerSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'ui', 'components', 'repo-picker.tsx'),
+      'utf8'
+    );
+    const distHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', 'app.html'), 'utf8');
+    assert.ok(appSrc.includes('needsInitialRepoSelection'));
+    assert.ok(appSrc.includes('paneRepoConfirmed'));
+    assert.ok(appSrc.includes('gw-initial-repo-gate'));
+    assert.ok(appSrc.includes('viewPaneId'));
+    assert.ok(pickerSrc.includes('gw-gate-browse-all-btn'));
+    assert.ok(distHtml.includes('gw-initial-repo-gate'));
+    assert.ok(distHtml.includes('gw-gate-browse-all-btn'));
+    assert.ok(!distHtml.includes('\u00b7'));
+    assert.ok(!appSrc.includes('\u00b7'));
+  } finally {
+    if (mcpChild && !mcpChild.killed) {
+      mcpChild.kill('SIGTERM');
+      await new Promise((resolve) => mcpChild.once('exit', resolve));
+    }
+    delete process.env.GITHUB_WAKEUP_DATA_DIR;
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

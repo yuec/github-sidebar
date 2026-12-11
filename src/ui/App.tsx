@@ -79,7 +79,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 const CLIENT_UI_VERSION =
-  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.16';
+  typeof __GITHUB_WAKEUP_UI_VERSION__ !== 'undefined' ? __GITHUB_WAKEUP_UI_VERSION__ : '1.6.17';
 
 function compareSemver(a: string, b: string): number {
   const pa = String(a || '')
@@ -176,7 +176,7 @@ export default function WakeupApp() {
   const [searchResults, setSearchResults] = React.useState<SessionItem[] | null>(null);
   const [searchingSidebar, setSearchingSidebar] = React.useState(false);
   const searchReqSeqRef = React.useRef(0);
-  const [repoScope, setRepoScope] = React.useState<string>(() => readStoredRepoScope() || 'auto');
+  const [repoScope, setRepoScope] = React.useState<string>('auto');
   const [onlyMine, setOnlyMine] = React.useState(true);
   const [filterChip, setFilterChip] = React.useState<'all' | 'pending' | 'unread'>('all');
   const [typeFilter, setTypeFilter] = React.useState<'all' | 'pr' | 'issue' | 'closed'>('all');
@@ -226,6 +226,7 @@ export default function WakeupApp() {
   // Repo Picker & Quick-Bind state
   const [repoPickerOpen, setRepoPickerOpen] = React.useState(false);
   const [repoPickerTab, setRepoPickerTab] = React.useState<RepoPickerTab>('github');
+  const [paneRepoConfirmed, setPaneRepoConfirmed] = React.useState(false);
   const [quickBindDismissed, setQuickBindDismissed] = React.useState(false);
   const [pickingFolder, setPickingFolder] = React.useState(false);
   const [repoCatalog, setRepoCatalog] = React.useState<RepoCatalogState>({
@@ -247,6 +248,8 @@ export default function WakeupApp() {
   const connectedRef = React.useRef(false);
   const bootPhaseRef = React.useRef(bootPhase);
   bootPhaseRef.current = bootPhase;
+  const workspaceSourceRef = React.useRef(workspaceSource);
+  workspaceSourceRef.current = workspaceSource;
   const activeSessionRef = React.useRef<SessionItem | null>(null);
   const projectsRef = React.useRef<ProjectConfig[]>([]);
   const capabilitiesRef = React.useRef<HostCaps | null>(null);
@@ -330,36 +333,6 @@ export default function WakeupApp() {
     if (nextProjectsList) {
       setProjects(nextProjectsList);
     }
-    if (
-      typeof data.savedRepoScope === 'string' &&
-      !hydratedScopeRef.current &&
-      !userChangedScopeRef.current
-    ) {
-      hydratedScopeRef.current = true;
-      const rawSaved = data.savedRepoScope.trim();
-      const candidateProjects = nextProjectsList ?? projectsRef.current;
-      const isConvPane = capabilitiesRef.current?.message !== false;
-      let resolved = '';
-      if (
-        rawSaved === 'auto' ||
-        rawSaved === 'all' ||
-        (rawSaved && candidateProjects.some((p) => p.id === rawSaved))
-      ) {
-        resolved = !isConvPane && rawSaved === 'auto' ? 'all' : rawSaved;
-      } else if (rawSaved === '') {
-        resolved = isConvPane ? 'auto' : 'all';
-      }
-      if (resolved) {
-        setRepoScope(resolved);
-        writeStoredRepoScope(resolved);
-      }
-    } else if (nextProjectsList) {
-      setRepoScope((prev) =>
-        prev === 'auto' || prev === 'all' || nextProjectsList.some((p) => p.id === prev)
-          ? prev
-          : 'auto'
-      );
-    }
     if (Array.isArray(data.sessions)) setSessions(data.sessions);
     const incomingBoundConv =
       typeof data.boundConversationId === 'string' ? data.boundConversationId.trim() : '';
@@ -375,11 +348,77 @@ export default function WakeupApp() {
       if ('activeWorkspace' in data) setActiveWorkspace(data.activeWorkspace ?? null);
       if (typeof data.workspaceSource === 'string') setWorkspaceSource(data.workspaceSource);
     }
+    const effectiveWsSource = ignoreGlobalWorkspaceOverwrite
+      ? 'conversation'
+      : typeof data.workspaceSource === 'string'
+        ? data.workspaceSource
+        : workspaceSourceRef.current;
+
+    if (
+      typeof data.savedRepoScope === 'string' &&
+      !hydratedScopeRef.current &&
+      !userChangedScopeRef.current &&
+      (capabilitiesRef.current !== null || effectiveWsSource === 'conversation')
+    ) {
+      hydratedScopeRef.current = true;
+      const rawSaved = data.savedRepoScope.trim();
+      const candidateProjects = nextProjectsList ?? projectsRef.current;
+      const isConvPane = capabilitiesRef.current?.message !== false;
+      let resolved = '';
+      if (isConvPane) {
+        if (effectiveWsSource === 'conversation') {
+          if (
+            rawSaved === 'all' ||
+            (rawSaved && candidateProjects.some((p) => p.id === rawSaved))
+          ) {
+            resolved = rawSaved;
+            setPaneRepoConfirmed(true);
+          } else {
+            resolved = 'auto';
+          }
+        } else {
+          resolved = 'auto';
+          setPaneRepoConfirmed(false);
+        }
+      } else {
+        if (
+          rawSaved === 'all' ||
+          (rawSaved && candidateProjects.some((p) => p.id === rawSaved))
+        ) {
+          resolved = rawSaved;
+        } else {
+          const localSaved = readStoredRepoScope();
+          resolved =
+            localSaved === 'all' ||
+            (localSaved && candidateProjects.some((p) => p.id === localSaved))
+              ? localSaved
+              : 'all';
+        }
+        if (resolved) {
+          writeStoredRepoScope(resolved);
+        }
+      }
+      if (resolved) {
+        setRepoScope(resolved);
+      }
+    } else if (nextProjectsList) {
+      setRepoScope((prev) =>
+        prev === 'auto' || prev === 'all' || nextProjectsList.some((p) => p.id === prev)
+          ? prev
+          : 'auto'
+      );
+    }
     if ('lastDetectedWorkspace' in data) setLastDetectedWorkspace(data.lastDetectedWorkspace ?? null);
     if (typeof data.hasLegacyWakeAgents === 'boolean') setHasLegacyWakeAgents(data.hasLegacyWakeAgents);
     if (Array.isArray(data.legacyWakeAgentIds)) setLegacyWakeAgentIds(data.legacyWakeAgentIds);
-    if ('activeSession' in data) setActiveSession(data.activeSession ?? null);
-    if (Array.isArray(data.timeline)) setTimeline(data.timeline);
+    const shouldApplyViewPayload =
+      Boolean(data.viewPaneId) ||
+      !activeSessionRef.current ||
+      data.activeSession?.session_key === activeSessionRef.current.session_key;
+    if (shouldApplyViewPayload) {
+      if ('activeSession' in data) setActiveSession(data.activeSession ?? null);
+      if (Array.isArray(data.timeline)) setTimeline(data.timeline);
+    }
     if (data.sidecar) setSidecar(data.sidecar);
     if ('ghAuth' in data && data.ghAuth) setGhAuth(data.ghAuth);
     if (data.agentApi) setAgentApi(data.agentApi);
@@ -651,6 +690,7 @@ export default function WakeupApp() {
   }, [callAppTool, showToast]);
 
   // Derived collections
+  const isBooting = bootPhase === 'connecting' || bootPhase === 'loading';
   const isDemoActive = Boolean(
     config?.demoMode &&
       !config?.demoCleared &&
@@ -658,6 +698,13 @@ export default function WakeupApp() {
   );
 
   const isConversationPane = Boolean(capabilities?.message);
+  const needsInitialRepoSelection = Boolean(
+    !isBooting &&
+      !isDemoActive &&
+      isConversationPane &&
+      !paneRepoConfirmed &&
+      workspaceSource !== 'conversation'
+  );
   const hasExplicitWorkspacePaths = Boolean(
     activeWorkspace &&
       ((activeWorkspace.workspacePaths?.length || 0) > 0 ||
@@ -666,6 +713,7 @@ export default function WakeupApp() {
   const isUnsupportedAutoScope = Boolean(
     !isDemoActive &&
       isConversationPane &&
+      workspaceSource === 'conversation' &&
       repoScope === 'auto' &&
       activeWorkspace &&
       (!activeWorkspace.detectedRepos || activeWorkspace.detectedRepos.length === 0) &&
@@ -674,6 +722,7 @@ export default function WakeupApp() {
   const isUnboundWorkspaceBrowse = Boolean(
     !isDemoActive &&
       isConversationPane &&
+      workspaceSource === 'conversation' &&
       repoScope === 'auto' &&
       !hasExplicitWorkspacePaths &&
       (!activeWorkspace?.detectedRepos || activeWorkspace.detectedRepos.length === 0) &&
@@ -705,19 +754,22 @@ export default function WakeupApp() {
   }, [hasExplicitWorkspacePaths, isUnsupportedAutoScope, activeWorkspace]);
 
   const scopedProjects = React.useMemo(() => {
-    if (isUnsupportedAutoScope) {
+    if (needsInitialRepoSelection || isUnsupportedAutoScope) {
       return [];
     }
     if (repoScope === 'all' || projects.length <= 1) {
       return projects;
     }
     if (repoScope === 'auto') {
-      const current = projects.filter((p) => p.isCurrentWorkspace);
-      return current.length > 0 ? current : projects;
+      if (workspaceSource === 'conversation') {
+        const current = projects.filter((p) => p.isCurrentWorkspace);
+        if (current.length > 0) return current;
+      }
+      return projects;
     }
     const pinned = projects.filter((p) => p.id === repoScope);
     return pinned.length > 0 ? pinned : projects;
-  }, [isUnsupportedAutoScope, projects, repoScope]);
+  }, [isUnsupportedAutoScope, needsInitialRepoSelection, projects, repoScope, workspaceSource]);
 
   const scopedProjectIds = React.useMemo(
     () => new Set(scopedProjects.map((p) => p.id)),
@@ -843,11 +895,21 @@ export default function WakeupApp() {
   const handleRepoScopeChange = React.useCallback(
     async (nextScope: string) => {
       userChangedScopeRef.current = true;
+      if (nextScope === 'auto' && isConversationPane && workspaceSource !== 'conversation') {
+        setPaneRepoConfirmed(false);
+        setRepoScope('auto');
+        autoLockedConvProjectRef.current = '';
+        await syncPaneScope('', { receiveWakeup: false });
+        return;
+      }
       setRepoScope(nextScope);
-      writeStoredRepoScope(nextScope);
+      if (!isConversationPane || workspaceSource === 'conversation') {
+        writeStoredRepoScope(nextScope);
+      }
       if (!isConversationPane || isDemoActive) return;
 
       if (nextScope === 'all') {
+        setPaneRepoConfirmed(true);
         autoLockedConvProjectRef.current = '';
         await syncPaneScope('', { receiveWakeup: false, uiScope: 'all' });
         return;
@@ -869,6 +931,7 @@ export default function WakeupApp() {
         return;
       }
 
+      setPaneRepoConfirmed(true);
       userPausedProjectsRef.current.delete(nextScope);
       const res = await syncPaneScope(nextScope, { claimIfUnowned: true, uiScope: nextScope });
       const proj = projects.find((p) => p.id === nextScope);
@@ -897,8 +960,11 @@ export default function WakeupApp() {
       if (enable) {
         userPausedProjectsRef.current.delete(pid);
         userChangedScopeRef.current = true;
+        setPaneRepoConfirmed(true);
         setRepoScope(pid);
-        writeStoredRepoScope(pid);
+        if (workspaceSource === 'conversation') {
+          writeStoredRepoScope(pid);
+        }
         const res = await syncPaneScope(pid, {
           forceTakeover: true,
           receiveWakeup: true,
@@ -1301,6 +1367,9 @@ export default function WakeupApp() {
           sessionKey,
           refresh: false,
           paneId: PANE_ID,
+          ...(boundConversationIdRef.current
+            ? { conversationId: boundConversationIdRef.current }
+            : {}),
         });
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err));
@@ -1586,8 +1655,14 @@ export default function WakeupApp() {
       if (cnt > 0) {
         setRepoPickerOpen(false);
         setQuickBindDismissed(true);
-        if (summary?.scanSource === 'manual' && summary?.projectIds?.[0]) {
-          void handleRepoScopeChange(summary.projectIds[0]);
+        setPaneRepoConfirmed(true);
+        const targetPid = summary?.projectIds?.[0];
+        if (
+          targetPid &&
+          (summary?.scanSource === 'manual' ||
+            (isConversationPane && workspaceSource !== 'conversation'))
+        ) {
+          void handleRepoScopeChange(targetPid);
         }
         showToast(
           reg > 0
@@ -1806,7 +1881,10 @@ export default function WakeupApp() {
 
       userChangedScopeRef.current = true;
       setRepoScope(pid);
-      writeStoredRepoScope(pid);
+      if (!isConversationPane || workspaceSource === 'conversation') {
+        writeStoredRepoScope(pid);
+      }
+      setPaneRepoConfirmed(true);
       setRepoPickerOpen(false);
       setQuickBindDismissed(true);
 
@@ -1941,7 +2019,6 @@ export default function WakeupApp() {
       ? paneWakeupOwners[viewedSingleProject.id]
       : undefined;
 
-  const isBooting = bootPhase === 'connecting' || bootPhase === 'loading';
   const showTopProgress = isBooting || syncingAll || loadingSession || markingAllRead;
   const scopedUnreadSessionsCount = sessions.filter(
     (s) => scopedProjectIds.has(s.project_id) && s.unread_count > 0
@@ -2132,7 +2209,12 @@ export default function WakeupApp() {
           </div>
         )}
 
-        {!isBooting && !isDemoActive && viewedSingleProject && viewedPendingPaneCount > 0 && !isOwningViewedSingle && (
+        {!isBooting &&
+          !needsInitialRepoSelection &&
+          !isDemoActive &&
+          viewedSingleProject &&
+          viewedPendingPaneCount > 0 &&
+          !isOwningViewedSingle && (
           <div className="flex min-h-[30px] shrink-0 items-center justify-between gap-2 border-b bg-amber-500/12 px-3 py-1 text-[11.5px] text-amber-800 dark:text-amber-300">
             <span className="truncate">
               {`「${viewedSingleProject.alias || viewedSingleProject.repo}」有 ${viewedPendingPaneCount} 条待投递唤醒（本窗格未接管接收）`}
@@ -2213,6 +2295,51 @@ export default function WakeupApp() {
               </Button>
             </EmptyContent>
           </Empty>
+        ) : needsInitialRepoSelection ? (
+          <div
+            id="gw-initial-repo-gate"
+            className="gw-content-reveal flex min-h-0 flex-1 overflow-y-auto bg-muted/20 p-3 sm:p-6"
+          >
+            <div className="m-auto w-full max-w-[540px]">
+              <RepoPickerContent
+                mode="gate"
+                tab={repoPickerTab}
+                onTabChange={setRepoPickerTab}
+                projects={projects}
+                ghAuth={ghAuth}
+                catalog={repoCatalog}
+                paneId={PANE_ID}
+                isConversationPane={isConversationPane}
+                paneWakeupOwners={paneWakeupOwners}
+                pickingFolder={pickingFolder}
+                folderPickSupported={repoCatalog.platform !== 'unsupported'}
+                hasLegacyWakeAgents={hasLegacyWakeAgents}
+                legacyWakeAgentIds={legacyWakeAgentIds}
+                onLoadGitHubRepos={handleLoadGitHubRepos}
+                onRefreshAuthAndLoad={handleRefreshAuthAndLoad}
+                onPickLocalFolder={handlePickLocalFolder}
+                onScanWorkspacePath={(p) => handleScanWorkspace(p)}
+                onConfirmSelection={handleConfirmRepoPick}
+                onOpenExternalUrl={(url) => {
+                  void openExternalUrl(url);
+                }}
+                onCopyText={copyTextSafe}
+                onOpenLegacyImport={() => {
+                  setSheetTab('projects');
+                  setLegacyOpenDefault(true);
+                  setSheetOpen(true);
+                }}
+                onRestoreDemo={async () => {
+                  await callAppTool('app_demo_action', { action: 'restore_demo' });
+                  showToast('已恢复示例数据');
+                }}
+                onBrowseAll={() => {
+                  setPaneRepoConfirmed(true);
+                  void handleRepoScopeChange('all');
+                }}
+              />
+            </div>
+          </div>
         ) : (
         <div className="gw-content-reveal relative flex min-h-0 flex-1 overflow-hidden">
           <SessionSidebar
